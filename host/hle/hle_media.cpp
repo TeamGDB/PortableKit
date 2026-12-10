@@ -21,9 +21,14 @@
 #include "input/bindings.hpp"
 #include "settings/settings.hpp"
 #include "gpu/ge_state.hpp"
-#include "perf/frame_stats.hpp"
-#if defined(PORTABLEKIT_HAS_RENDERER)
+#include "gpu/renderer.hpp"
+#if defined(PORTABLEKIT_GLES_RENDERER)
+#include "gpu/gles_renderer.hpp"
+#elif defined(PORTABLEKIT_HAS_RENDERER)
 #include "gpu/vulkan_renderer.hpp"
+#endif
+#include "perf/frame_stats.hpp"
+#if defined(PORTABLEKIT_HAS_RENDERER) && !defined(PORTABLEKIT_GLES_RENDERER)
 #include "ui/ui.hpp"
 #endif
 
@@ -124,7 +129,7 @@ struct MediaState {
     std::int32_t output2_channel{-1};
     gpu::GeState ge;
 #if defined(PORTABLEKIT_HAS_RENDERER)
-    std::unique_ptr<gpu::VulkanRenderer> renderer;
+    std::unique_ptr<gpu::Renderer> renderer;
 #endif
 };
 
@@ -187,7 +192,7 @@ void run_ge_list(Runtime &rt, std::uint32_t id) {
     });
 #if defined(PORTABLEKIT_HAS_RENDERER)
     if (media().renderer && media().renderer->available()) {
-        gpu::VulkanRenderer &renderer = *media().renderer;
+        gpu::Renderer &renderer = *media().renderer;
         const psprecomp::GuestMemory &memory = rt.memory();
         renderer.begin_display_list();
         media().ge.set_raw_vertices(renderer.gpu_decode(), renderer.check_gpu_decode());
@@ -215,7 +220,7 @@ void run_ge_list(Runtime &rt, std::uint32_t id) {
 // The mouse's motion since the previous pump, as degrees for the camera
 // layer. Added after the flip, so whoever drives the camera takes it in the
 // update this frame leads to.
-void feed_mouse(gpu::VulkanRenderer &renderer) {
+void feed_mouse(gpu::Renderer &renderer) {
     const settings::Settings &s = settings::current();
     // A drag on the touch screen: Touch camera speed degrees for the screen's
     // height, slowed while aiming as the mouse is.
@@ -270,7 +275,7 @@ void present_frame(Runtime &rt) {
         perf::end_frame(kernel().now_us());
         return;
     }
-    gpu::VulkanRenderer &renderer = *media().renderer;
+    gpu::Renderer &renderer = *media().renderer;
     static const bool pump_set = [&rt] {
         // A stalled game still answers closing the window and SIGTERM.
         stall_watchdog::set_stalled_pump([&rt] {
@@ -297,7 +302,9 @@ void present_frame(Runtime &rt) {
         renderer.upload_frame(address, rt.memory().raw_pointer(address, bytes), display.width, display.height,
                               display.buffer_width);
     }
+#if !defined(PORTABLEKIT_GLES_RENDERER)
     ui::draw_over_game();
+#endif
     renderer.write_back_frame(rt.memory());
     // A load running fast flips far more often than the display refreshes.
     renderer.set_fast_forward(fast_loading::active());
@@ -353,6 +360,7 @@ void present_frame(Runtime &rt) {
     feed_mouse(renderer);
     if (!window_open) {
         rt.stop("window closed");
+#if !defined(PORTABLEKIT_GLES_RENDERER)
     } else if (ui::take_quit_request()) {
         rt.stop("quit from the menu");
     } else if (!ui::menu_over_game() && ui::menu_requested()) {
@@ -375,6 +383,8 @@ void present_frame(Runtime &rt) {
             // drawn over each frame and takes all input until it closes.
             ui::open_menu_over_game();
         }
+    }
+#endif
     }
 #else
     (void)rt;
@@ -1144,11 +1154,11 @@ void register_media(HleRegistrar &hle) {
 }
 
 #if defined(PORTABLEKIT_HAS_RENDERER)
-gpu::VulkanRenderer *active_renderer() {
+gpu::Renderer *active_renderer() {
     return media().renderer && media().renderer->available() ? media().renderer.get() : nullptr;
 }
 
-gpu::VulkanRenderer *ensure_renderer() {
+gpu::Renderer *ensure_renderer() {
     static bool tried = false;
     if (tried) return active_renderer();
     tried = true;
@@ -1156,7 +1166,12 @@ gpu::VulkanRenderer *ensure_renderer() {
         std::cout << "Renderer: disabled by " << portablekit::env_name("NO_RENDER") << "\n";
         return nullptr;
     }
-    auto renderer = std::make_unique<gpu::VulkanRenderer>();
+    std::unique_ptr<gpu::Renderer> renderer;
+#if defined(PORTABLEKIT_GLES_RENDERER)
+    renderer = std::make_unique<gpu::GlesRenderer>();
+#else
+    renderer = std::make_unique<gpu::VulkanRenderer>();
+#endif
     std::string error;
     gpu::RendererConfig config;
     // Tells windows apart when several instances run side by side, e.g. two
@@ -1168,14 +1183,16 @@ gpu::VulkanRenderer *ensure_renderer() {
         return nullptr;
     }
     media().renderer = std::move(renderer);
-    ui::attach(*media().renderer);
+#if !defined(PORTABLEKIT_GLES_RENDERER)
+    ui::attach(*static_cast<gpu::VulkanRenderer *>(media().renderer.get()));
+#endif
     // Frame interpolation presents between flips: while the kernel waits for
     // real time, and while the game's code runs.
     kernel().set_idle_hook([](std::chrono::steady_clock::time_point wake) {
-        if (gpu::VulkanRenderer *active = active_renderer()) active->present_until(wake);
+        if (gpu::Renderer *active = active_renderer()) active->present_until(wake);
     });
     kernel().set_poll_hook([] {
-        if (gpu::VulkanRenderer *active = active_renderer()) active->present_due();
+        if (gpu::Renderer *active = active_renderer()) active->present_due();
     });
     return media().renderer.get();
 }
