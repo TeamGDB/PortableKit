@@ -118,6 +118,10 @@ set(PORTABLEKIT_RENDERER_SOURCES
     third_party/imgui/backends/imgui_impl_vulkan.cpp
     CACHE INTERNAL "PortableKit renderer and interface sources")
 
+set(PORTABLEKIT_GLES_RENDERER_SOURCES
+    host/gpu/gles_renderer.cpp
+    CACHE INTERNAL "PortableKit GLES renderer sources")
+
 function(_portablekit_prefix out root)
     set(result)
     foreach(source IN LISTS ARGN)
@@ -295,11 +299,25 @@ function(portablekit_add_game target)
             PORTABLEKIT_HOST_MAIN_NAME=${GAME_HOST_MAIN_NAME})
     endif()
 
-    # Renderer: SDL3 for the window and Vulkan for drawing. Both are optional
+    # Renderer: SDL3 for the window and Vulkan for drawing by default. Both are optional
     # so a port still builds headless on a machine without them.
     option(PORTABLEKIT_RENDERER "Build the Vulkan renderer" ON)
+    option(PORTABLEKIT_GLES_RENDERER "Build the SDL2/EGL/GLES renderer instead of Vulkan" OFF)
     set(renderer_sources)
-    if(PORTABLEKIT_RENDERER)
+    set(portablekit_renderer_backend "")
+    if(PORTABLEKIT_GLES_RENDERER)
+        find_package(SDL2 QUIET)
+        find_package(OpenGL QUIET COMPONENTS EGL)
+        if(SDL2_FOUND AND OpenGL_FOUND AND OpenGL_EGL_FOUND)
+            _portablekit_prefix(renderer_sources "${PORTABLEKIT_ROOT}" ${PORTABLEKIT_GLES_RENDERER_SOURCES})
+            set(portablekit_renderer_backend "gles")
+            message(STATUS "${target}: GLES renderer enabled (SDL2/EGL)")
+        else()
+            message(STATUS "${target}: GLES renderer disabled (SDL2, EGL or OpenGL not found)")
+            set(PORTABLEKIT_GLES_RENDERER OFF)
+        endif()
+    endif()
+    if(PORTABLEKIT_RENDERER AND NOT PORTABLEKIT_GLES_RENDERER)
         find_package(SDL3 QUIET)
         find_package(Vulkan QUIET)
         find_program(PORTABLEKIT_GLSLANG NAMES glslangValidator glslang)
@@ -335,6 +353,7 @@ function(portablekit_add_game target)
                 COMMENT "Compiling GE shaders to SPIR-V")
             add_custom_target(${target}_shaders DEPENDS "${shader_inc}")
             _portablekit_prefix(renderer_sources "${PORTABLEKIT_ROOT}" ${PORTABLEKIT_RENDERER_SOURCES})
+            set(portablekit_renderer_backend "vulkan")
             message(STATUS "${target}: Vulkan renderer enabled")
         else()
             message(STATUS "${target}: renderer disabled (SDL3, Vulkan, glslang or Python 3 not found)")
@@ -430,22 +449,27 @@ inline constexpr const char *kBuildLabel = \"${PORTABLEKIT_BUILD_LABEL}\";
     if(PORTABLEKIT_BUILD_LABEL)
         message(STATUS "${target}: build label \"${PORTABLEKIT_BUILD_LABEL}\"")
     endif()
-    if(PORTABLEKIT_RENDERER)
-        add_dependencies(${target} ${target}_shaders)
-        # The sink opens its own SDL audio subsystem, so it only needs SDL to exist.
-        target_compile_definitions(${target} PRIVATE
-            PORTABLEKIT_HAS_RENDERER=1 PORTABLEKIT_HAS_SDL_AUDIO=1 PORTABLEKIT_HAS_SDL=1)
-        target_include_directories(${target} PRIVATE
-            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
-            "${PORTABLEKIT_ROOT}/third_party/imgui")
-        target_link_libraries(${target} PRIVATE SDL3::SDL3 Vulkan::Vulkan)
-        # Windows finds a DLL next to the executable or on PATH, and SDL3's
-        # development package puts it in neither: put it next to the
-        # executable, as the FFmpeg DLLs already are.
-        if(WIN32 AND TARGET SDL3::SDL3-shared)
-            add_custom_command(TARGET ${target} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        "$<TARGET_FILE:SDL3::SDL3-shared>" "$<TARGET_FILE_DIR:${target}>")
+    if(portablekit_renderer_backend)
+        target_compile_definitions(${target} PRIVATE PORTABLEKIT_HAS_RENDERER=1)
+        if(portablekit_renderer_backend STREQUAL "gles")
+            target_compile_definitions(${target} PRIVATE PORTABLEKIT_GLES_RENDERER=1)
+            target_link_libraries(${target} PRIVATE SDL2::SDL2 OpenGL::EGL OpenGL::OpenGL)
+        else()
+            # The sink opens its own SDL audio subsystem, so it only needs SDL to exist.
+            target_compile_definitions(${target} PRIVATE PORTABLEKIT_HAS_SDL_AUDIO=1 PORTABLEKIT_HAS_SDL=1)
+            add_dependencies(${target} ${target}_shaders)
+            target_include_directories(${target} PRIVATE
+                "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+                "${PORTABLEKIT_ROOT}/third_party/imgui")
+            target_link_libraries(${target} PRIVATE SDL3::SDL3 Vulkan::Vulkan)
+            # Windows finds a DLL next to the executable or on PATH, and SDL3's
+            # development package puts it in neither: put it next to the
+            # executable, as the FFmpeg DLLs already are.
+            if(WIN32 AND TARGET SDL3::SDL3-shared)
+                add_custom_command(TARGET ${target} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                            "$<TARGET_FILE:SDL3::SDL3-shared>" "$<TARGET_FILE_DIR:${target}>")
+            endif()
         endif()
     endif()
     target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated_version")
