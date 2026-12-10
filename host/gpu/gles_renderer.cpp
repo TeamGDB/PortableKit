@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -361,6 +362,21 @@ bool GlesRenderer::make_context(const RendererConfig &config, std::string &error
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
 
+    // On a KMSDRM handheld the panel mode is the window size: ask SDL for
+    // the current display mode instead of defaulting to the desktop-sized
+    // window, which the driver would crop or scale unpredictably. The
+    // render target keeps its own extent; only presentation changes (the
+    // fit blit in draw_target_to_screen).
+    if (const char *video_driver = std::getenv("SDL_VIDEODRIVER");
+        video_driver != nullptr && std::strstr(video_driver, "kmsdrm") != nullptr) {
+        SDL_DisplayMode mode{};
+        if (SDL_GetCurrentDisplayMode(0, &mode) == 0 && mode.w > 0 && mode.h > 0) {
+            window_width_ = static_cast<std::uint32_t>(mode.w);
+            window_height_ = static_cast<std::uint32_t>(mode.h);
+            std::cerr << "[gles] kmsdrm display " << window_width_ << "x" << window_height_ << "\n";
+        }
+    }
+
     window_ = SDL_CreateWindow(config.title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                static_cast<int>(window_width_), static_cast<int>(window_height_),
                                SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
@@ -368,6 +384,15 @@ bool GlesRenderer::make_context(const RendererConfig &config, std::string &error
         error = std::string("SDL2 window failed: ") + SDL_GetError();
         SDL_Quit();
         return false;
+    }
+    {
+        int actual_width = 0;
+        int actual_height = 0;
+        SDL_GetWindowSize(window_, &actual_width, &actual_height);
+        if (actual_width > 0 && actual_height > 0) {
+            window_width_ = static_cast<std::uint32_t>(actual_width);
+            window_height_ = static_cast<std::uint32_t>(actual_height);
+        }
     }
 
     gl_context_ = SDL_GL_CreateContext(window_);
@@ -1198,8 +1223,34 @@ void GlesRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
 
 void GlesRenderer::draw_target_to_screen(const Target &target) {
     SDL_GL_MakeCurrent(window_, gl_context_);
-    glViewport(0, 0, static_cast<GLsizei>(window_width_), static_cast<GLsizei>(window_height_));
+    // Fit the target into the window preserving aspect. The R36S panel is
+    // 640x480 (4:3) and the guest frame is 480x272: a 2x integer scale
+    // (960x544) does not fit the panel and a 1x integer scale wastes it, so
+    // fit-to-window with letterbox bars (cleared black below) is the
+    // display path. On a desktop window matching the target aspect this
+    // computes the full rect, i.e. the previous behaviour.
+    const float target_aspect = static_cast<float>(target.width * target.extent_scale) /
+                                static_cast<float>(target.height * target.extent_scale);
+    GLint view_w = static_cast<GLint>(window_width_);
+    GLint view_h = static_cast<GLint>(window_height_);
+    if (static_cast<float>(view_w) > static_cast<float>(view_h) * target_aspect) {
+        view_w = static_cast<GLint>(std::lround(static_cast<float>(view_h) * target_aspect));
+    } else {
+        view_h = static_cast<GLint>(std::lround(static_cast<float>(view_w) / target_aspect));
+    }
+    const GLint view_x = (static_cast<GLint>(window_width_) - view_w) / 2;
+    const GLint view_y = (static_cast<GLint>(window_height_) - view_h) / 2;
+    {
+        static bool logged = false;
+        if (!logged) {
+            std::cerr << "[gles] present fit viewport " << view_x << "," << view_y << " " << view_w << "x" << view_h
+                      << " into window " << window_width_ << "x" << window_height_ << "\n";
+            logged = true;
+        }
+    }
+    glViewport(view_x, view_y, view_w, view_h);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
@@ -1244,6 +1295,11 @@ void GlesRenderer::draw_target_to_screen(const Target &target) {
     glUseProgram(blit_program);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, target.color_texture);
+    // The blit downscales the 2x target to the panel; linear filtering
+    // avoids the aliasing the target's nearest sampling would give there.
+    // (Filter state does not affect rendering into the target or readback.)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glUniform1i(glGetUniformLocation(blit_program, "u_tex"), 0);
     glBindVertexArray(blit_vao);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
