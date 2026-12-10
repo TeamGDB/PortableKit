@@ -2,6 +2,11 @@
 
 #include "texture_decode.hpp"
 
+#include "../profile.hpp"
+#include "input/bindings.hpp"
+#include "settings/settings.hpp"
+#include "ui/input_script.hpp"
+
 #include <SDL2/SDL.h>
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
@@ -617,42 +622,140 @@ void GlesRenderer::handle_sdl_event(const SDL_Event &event) {
 }
 
 void GlesRenderer::note_pad_from_sdl() {
-    pad_ = PadState{};
+    SDL_PumpEvents();
+    // Open the first gamepad. The input script's virtual pad takes over
+    // from a real one, as in the Vulkan backend, so a controller within
+    // reach does not steal a scripted run.
+    const auto open_at = [this](int index) {
+        gamepad_ = SDL_GameControllerOpen(index);
+        if (gamepad_ != nullptr) {
+            const char *name = SDL_GameControllerName(gamepad_);
+            std::cout << "[pad] " << (name != nullptr ? name : "gamepad") << " connected\n";
+        }
+    };
     if (gamepad_ == nullptr) {
-        if (SDL_NumJoysticks() > 0) {
+        for (int index = 0; index < SDL_NumJoysticks(); ++index) {
+            if (SDL_IsGameController(index)) {
+                open_at(index);
+                break;
+            }
+        }
+    } else {
+        const char *current_name = SDL_GameControllerName(gamepad_);
+        if (current_name == nullptr || std::strcmp(current_name, portablekit::kInputScriptName) != 0) {
             for (int index = 0; index < SDL_NumJoysticks(); ++index) {
-                if (SDL_IsGameController(index)) {
-                    gamepad_ = SDL_GameControllerOpen(index);
-                    if (gamepad_ != nullptr) break;
+                const char *name = SDL_IsGameController(index) ? SDL_GameControllerNameForIndex(index) : nullptr;
+                if (name != nullptr && std::strcmp(name, portablekit::kInputScriptName) == 0) {
+                    SDL_GameControllerClose(gamepad_);
+                    gamepad_ = nullptr;
+                    open_at(index);
+                    break;
                 }
             }
         }
     }
-    if (gamepad_ == nullptr) return;
-    auto pressed = [this](SDL_GameControllerButton button) { return SDL_GameControllerGetButton(gamepad_, button); };
-    if (pressed(SDL_CONTROLLER_BUTTON_A)) pad_.buttons |= 0x2000;
-    if (pressed(SDL_CONTROLLER_BUTTON_B)) pad_.buttons |= 0x8000;
-    if (pressed(SDL_CONTROLLER_BUTTON_X)) pad_.buttons |= 0x4000;
-    if (pressed(SDL_CONTROLLER_BUTTON_Y)) pad_.buttons |= 0x1000;
-    if (pressed(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) pad_.buttons |= 0x0100;
-    if (pressed(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) pad_.buttons |= 0x0200;
-    if (pressed(SDL_CONTROLLER_BUTTON_BACK)) pad_.buttons |= 0x0800;
-    if (pressed(SDL_CONTROLLER_BUTTON_START)) pad_.buttons |= 0x0400;
-    if (pressed(SDL_CONTROLLER_BUTTON_LEFTSTICK)) pad_.buttons |= 0x0020;
-    if (pressed(SDL_CONTROLLER_BUTTON_RIGHTSTICK)) pad_.buttons |= 0x0040;
-    if (pressed(SDL_CONTROLLER_BUTTON_DPAD_UP)) pad_.buttons |= 0x0080;
-    if (pressed(SDL_CONTROLLER_BUTTON_DPAD_DOWN)) pad_.buttons |= 0x0040;
-    if (pressed(SDL_CONTROLLER_BUTTON_DPAD_LEFT)) pad_.buttons |= 0x0020;
-    if (pressed(SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) pad_.buttons |= 0x0010;
-    const float lx = SDL_GameControllerGetAxis(gamepad_, SDL_CONTROLLER_AXIS_LEFTX) / 32767.0f;
-    const float ly = SDL_GameControllerGetAxis(gamepad_, SDL_CONTROLLER_AXIS_LEFTY) / 32767.0f;
-    const float rx = SDL_GameControllerGetAxis(gamepad_, SDL_CONTROLLER_AXIS_RIGHTX) / 32767.0f;
-    const float ry = SDL_GameControllerGetAxis(gamepad_, SDL_CONTROLLER_AXIS_RIGHTY) / 32767.0f;
-    auto axis = [](float v) { return static_cast<std::uint8_t>(std::clamp(128.0f + v * 127.0f, 0.0f, 255.0f)); };
-    pad_.analog_x = axis(lx);
-    pad_.analog_y = axis(ly);
-    pad_.right_x = axis(rx);
-    pad_.right_y = axis(ry);
+
+    const settings::Settings &player = settings::current();
+    const Uint8 *keys = SDL_GetKeyboardState(nullptr);
+    const input::PadInput typed = input::read(player.bindings, [&](input::Binding binding) {
+        if (input::mouse_button_of(binding) != 0) return false;
+        const int position = input::key_position(binding);
+        return position >= 0 && position < 512 &&
+               ((keys != nullptr && position < 512 && keys[position]) ||
+                scripted_key_down_[static_cast<std::size_t>(position)]);
+    });
+    PadState next{};
+    next.buttons = typed.buttons;
+    int analog_x = typed.stick_x;
+    int analog_y = typed.stick_y;
+    if (player.right_stick == settings::RightStick::Camera) {
+        next.right_x = static_cast<std::uint8_t>(0x80 + typed.camera_x);
+        next.right_y = static_cast<std::uint8_t>(0x80 + typed.camera_y);
+    } else if (player.right_stick == settings::RightStick::DPad) {
+        if (typed.camera_x < 0) next.buttons |= 0x0080u;
+        if (typed.camera_x > 0) next.buttons |= 0x0020u;
+        if (typed.camera_y < 0) next.buttons |= 0x0010u;
+        if (typed.camera_y > 0) next.buttons |= 0x0040u;
+    }
+
+    if (gamepad_ != nullptr) {
+        // The same mapping as read_gamepad() in the Vulkan reference: bits
+        // follow SceCtrlButtons, south/east are confirm/back by the
+        // console's setting, analog triggers press L/R past the trigger
+        // point, and both sticks go through the radial deadzone rescale.
+        // (Trigger profiles, tilt jumps and touch controls are Vulkan/UI
+        // backend features this skeleton does not carry.)
+        const std::uint32_t confirm = portablekit::game().confirm_button == 1u ? 0x4000u : 0x2000u;
+        const std::uint32_t back = confirm ^ 0x6000u;
+        const auto held = [&](SDL_GameControllerButton button, std::uint32_t bit) {
+            if (SDL_GameControllerGetButton(gamepad_, button)) next.buttons |= bit;
+        };
+        held(SDL_CONTROLLER_BUTTON_DPAD_UP, 0x0010u);
+        held(SDL_CONTROLLER_BUTTON_DPAD_RIGHT, 0x0020u);
+        held(SDL_CONTROLLER_BUTTON_DPAD_DOWN, 0x0040u);
+        held(SDL_CONTROLLER_BUTTON_DPAD_LEFT, 0x0080u);
+        held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER, 0x0100u);
+        held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, 0x0200u);
+        held(SDL_CONTROLLER_BUTTON_START, 0x0008u);
+        held(SDL_CONTROLLER_BUTTON_BACK, 0x0001u);
+        held(SDL_CONTROLLER_BUTTON_Y, 0x1000u);
+        held(SDL_CONTROLLER_BUTTON_X, 0x8000u);
+        held(SDL_CONTROLLER_BUTTON_A, player.confirm_south ? confirm : back);
+        held(SDL_CONTROLLER_BUTTON_B, player.confirm_south ? back : confirm);
+        const auto axis = [&](SDL_GameControllerAxis id) {
+            return std::clamp(static_cast<float>(SDL_GameControllerGetAxis(gamepad_, id)) / 32767.0f, -1.0f, 1.0f);
+        };
+        if (axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT) > player.trigger) next.buttons |= 0x0100u;
+        if (axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > player.trigger) next.buttons |= 0x0200u;
+        // Rescale the live range past the dead zone, as the reference does,
+        // otherwise leaving the zone snaps the stick to a sixth of travel.
+        const auto deflect = [&](float x, float y, std::uint8_t &out_x, std::uint8_t &out_y) {
+            const float length = std::sqrt(x * x + y * y);
+            if (length <= player.dead_zone) return;
+            const float scale = std::min((length - player.dead_zone) / (1.0f - player.dead_zone), 1.0f) / length;
+            out_x = static_cast<std::uint8_t>(std::clamp(0x80 + static_cast<int>(x * scale * 127.0f), 0, 255));
+            out_y = static_cast<std::uint8_t>(std::clamp(0x80 + static_cast<int>(y * scale * 127.0f), 0, 255));
+        };
+        const float right_x = axis(SDL_CONTROLLER_AXIS_RIGHTX);
+        const float right_y = axis(SDL_CONTROLLER_AXIS_RIGHTY);
+        if (player.right_stick == settings::RightStick::DPad) {
+            if (right_x < -player.right_stick_zone) next.buttons |= 0x0080u;
+            if (right_x > player.right_stick_zone) next.buttons |= 0x0020u;
+            if (right_y < -player.right_stick_zone) next.buttons |= 0x0010u;
+            if (right_y > player.right_stick_zone) next.buttons |= 0x0040u;
+        } else if (player.right_stick == settings::RightStick::Camera) {
+            deflect(player.invert_camera_x ? -right_x : right_x, player.invert_camera_y ? -right_y : right_y,
+                    next.right_x, next.right_y);
+        }
+        std::uint8_t nub_x = 0x80u;
+        std::uint8_t nub_y = 0x80u;
+        deflect(axis(SDL_CONTROLLER_AXIS_LEFTX), axis(SDL_CONTROLLER_AXIS_LEFTY), nub_x, nub_y);
+        analog_x += static_cast<int>(nub_x) - 0x80;
+        analog_y += static_cast<int>(nub_y) - 0x80;
+    }
+    next.analog_x = static_cast<std::uint8_t>(std::clamp(0x80 + analog_x, 0, 255));
+    next.analog_y = static_cast<std::uint8_t>(std::clamp(0x80 + analog_y, 0, 255));
+
+    // This skeleton has no in-game menu yet; Select+Start is the frontend
+    // chord that leaves the game through the normal quit path.
+    {
+        static bool hotkey_held = false;
+        const bool chord = (next.buttons & 0x0001u) != 0u && (next.buttons & 0x0008u) != 0u;
+        if (chord && !hotkey_held) {
+            std::cout << "[pad] menu hotkey (Select+Start): quit requested\n";
+            quit_ = true;
+        }
+        hotkey_held = chord;
+    }
+
+    if (portablekit::env("TRACE_PAD") != nullptr &&
+        (next.buttons != pad_.buttons || next.analog_x != pad_.analog_x || next.analog_y != pad_.analog_y ||
+         next.right_x != pad_.right_x || next.right_y != pad_.right_y)) {
+        std::cout << "[pad] buttons 0x" << std::hex << next.buttons << std::dec << " analog "
+                  << static_cast<int>(next.analog_x) << "," << static_cast<int>(next.analog_y) << " right "
+                  << static_cast<int>(next.right_x) << "," << static_cast<int>(next.right_y) << "\n";
+    }
+    pad_ = next;
 }
 
 void GlesRenderer::sample_pad() { note_pad_from_sdl(); }
