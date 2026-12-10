@@ -26,6 +26,7 @@ constexpr std::uint32_t kPspHeight = 272;
 constexpr std::uint32_t kVramBase = 0x04000000u;
 
 const char *kVertexShader = R"GLSL(
+#version 100
 attribute vec4 a_position;
 attribute vec3 a_normal;
 attribute vec2 a_texcoord;
@@ -150,6 +151,7 @@ void main() {
 )GLSL";
 
 const char *kFragmentShader = R"GLSL(
+#version 100
 precision mediump float;
 uniform sampler2D u_texture;
 uniform float u_use_texture;
@@ -1207,9 +1209,9 @@ void GlesRenderer::draw_target_to_screen(const Target &target) {
     static GLuint blit_vao = 0;
     static GLuint blit_vbo = 0;
     if (blit_program == 0) {
-        const char *vs = "attribute vec2 a_pos; attribute vec2 a_uv; varying vec2 v_uv;"
+        const char *vs = "#version 100\nattribute vec2 a_pos; attribute vec2 a_uv; varying vec2 v_uv;"
                          "void main(){ v_uv=a_uv; gl_Position=vec4(a_pos,0.0,1.0); }";
-        const char *fs = "precision mediump float; uniform sampler2D u_tex; varying vec2 v_uv;"
+        const char *fs = "#version 100\nprecision mediump float; uniform sampler2D u_tex; varying vec2 v_uv;"
                          "void main(){ gl_FragColor=texture2D(u_tex, v_uv); }";
         GLuint v = compile_shader(GL_VERTEX_SHADER, vs);
         GLuint f = compile_shader(GL_FRAGMENT_SHADER, fs);

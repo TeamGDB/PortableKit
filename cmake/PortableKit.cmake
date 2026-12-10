@@ -308,12 +308,18 @@ function(portablekit_add_game target)
     if(PORTABLEKIT_GLES_RENDERER)
         find_package(SDL2 QUIET)
         find_package(OpenGL QUIET COMPONENTS EGL)
-        if(SDL2_FOUND AND OpenGL_FOUND AND OpenGL_EGL_FOUND)
+        # Link GLESv2 directly instead of libOpenGL: the glvnd dispatch
+        # library selects an EGL vendor by ICD config, and on devices
+        # shipping only the Mesa vendor json it never reaches the
+        # vendor GLES library (on the R36S that meant no Mali shaders
+        # compiled at all). The direct GLESv2 library is that driver.
+        find_library(PORTABLEKIT_GLESV2_LIBRARY NAMES GLESv2)
+        if(SDL2_FOUND AND OpenGL_FOUND AND OpenGL_EGL_FOUND AND PORTABLEKIT_GLESV2_LIBRARY)
             _portablekit_prefix(renderer_sources "${PORTABLEKIT_ROOT}" ${PORTABLEKIT_GLES_RENDERER_SOURCES})
             set(portablekit_renderer_backend "gles")
             message(STATUS "${target}: GLES renderer enabled (SDL2/EGL)")
         else()
-            message(STATUS "${target}: GLES renderer disabled (SDL2, EGL or OpenGL not found)")
+            message(STATUS "${target}: GLES renderer disabled (SDL2, EGL or GLESv2 not found)")
             set(PORTABLEKIT_GLES_RENDERER OFF)
         endif()
     endif()
@@ -453,7 +459,7 @@ inline constexpr const char *kBuildLabel = \"${PORTABLEKIT_BUILD_LABEL}\";
         target_compile_definitions(${target} PRIVATE PORTABLEKIT_HAS_RENDERER=1)
         if(portablekit_renderer_backend STREQUAL "gles")
             target_compile_definitions(${target} PRIVATE PORTABLEKIT_GLES_RENDERER=1)
-            target_link_libraries(${target} PRIVATE SDL2::SDL2 OpenGL::EGL OpenGL::OpenGL)
+            target_link_libraries(${target} PRIVATE SDL2::SDL2 OpenGL::EGL ${PORTABLEKIT_GLESV2_LIBRARY})
         else()
             # The sink opens its own SDL audio subsystem, so it only needs SDL to exist.
             target_compile_definitions(${target} PRIVATE PORTABLEKIT_HAS_SDL_AUDIO=1 PORTABLEKIT_HAS_SDL=1)
