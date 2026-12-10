@@ -15,7 +15,11 @@
 #include <vector>
 
 #if defined(PORTABLEKIT_HAS_SDL_AUDIO)
+#if defined(PORTABLEKIT_HAS_SDL2_AUDIO)
+#include <SDL2/SDL.h>
+#else
 #include <SDL3/SDL.h>
+#endif
 #endif
 
 namespace portablekit::audio {
@@ -117,7 +121,9 @@ struct AudioSink::Impl {
     std::uint64_t seconds{};
 
     float gain{1.0f};
-#if defined(PORTABLEKIT_HAS_SDL_AUDIO)
+#if defined(PORTABLEKIT_HAS_SDL2_AUDIO)
+    SDL_AudioDeviceID device{};
+#elif defined(PORTABLEKIT_HAS_SDL_AUDIO)
     SDL_AudioStream *stream{};
 #endif
 
@@ -177,7 +183,25 @@ struct AudioSink::Impl {
 
 namespace {
 
-#if defined(PORTABLEKIT_HAS_SDL_AUDIO)
+#if defined(PORTABLEKIT_HAS_SDL2_AUDIO)
+// SDL2 callback form: fill the byte buffer the device hands us. The gain
+// SDL3 applies in the stream is applied here per sample; retire() already
+// wrote the dump at game levels, so only the device output is scaled.
+void SDLCALL feed_device_sdl2(void *user, Uint8 *stream_bytes, int len) {
+    auto *impl = static_cast<AudioSink::Impl *>(user);
+    const std::size_t frames = len > 0 ? static_cast<std::size_t>(len) / (kChannels * 2u) : 0u;
+    if (frames == 0u) {
+        if (len > 0) std::memset(stream_bytes, 0, static_cast<std::size_t>(len));
+        return;
+    }
+    std::lock_guard<std::mutex> guard(impl->lock);
+    impl->scratch.resize(frames * kChannels);
+    impl->retire(frames, impl->scratch.data(), true);
+    for (auto &sample : impl->scratch)
+        sample = saturate(static_cast<std::int32_t>(static_cast<float>(sample) * impl->gain));
+    std::memcpy(stream_bytes, impl->scratch.data(), frames * kChannels * sizeof(std::int16_t));
+}
+#elif defined(PORTABLEKIT_HAS_SDL_AUDIO)
 void SDLCALL feed_device(void *user, SDL_AudioStream *stream, int additional, int) {
     if (additional <= 0) return;
     auto *impl = static_cast<AudioSink::Impl *>(user);
@@ -220,7 +244,30 @@ void AudioSink::initialize() {
         std::cout << "Audio: disabled by " << portablekit::env_name("NO_AUDIO") << "\n";
         return;
     }
-#if defined(PORTABLEKIT_HAS_SDL_AUDIO)
+#if defined(PORTABLEKIT_HAS_SDL2_AUDIO)
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+        std::cerr << "Audio: SDL_InitSubSystem failed (" << SDL_GetError() << "); running silent\n";
+        return;
+    }
+    SDL_AudioSpec desired{};
+    desired.freq = static_cast<int>(kSampleRate);
+    desired.format = AUDIO_S16SYS;
+    desired.channels = static_cast<int>(kChannels);
+    // 1024 frames is ~23 ms at 44100 Hz; with the 8192-frame ring
+    // (~186 ms) and the 2048-frame prebuffer (~46 ms) this is the
+    // buffer/latency setting for the SDL2 device path (ALSA on Linux).
+    desired.samples = 1024;
+    desired.callback = &feed_device_sdl2;
+    desired.userdata = &impl;
+    SDL_AudioSpec obtained{};
+    impl.device = SDL_OpenAudioDevice(nullptr, 0, &desired, &obtained, 0);
+    if (impl.device == 0) {
+        std::cerr << "Audio: SDL_OpenAudioDevice failed (" << SDL_GetError() << "); running silent\n";
+        return;
+    }
+    SDL_PauseAudioDevice(impl.device, 0);
+    std::cout << "Audio: 44100 Hz stereo playback open (SDL2/ALSA, buffer " << obtained.samples << " frames)\n";
+#elif defined(PORTABLEKIT_HAS_SDL_AUDIO)
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         std::cerr << "Audio: SDL_InitSubSystem failed (" << SDL_GetError() << "); running silent\n";
         return;
@@ -246,7 +293,12 @@ void AudioSink::shutdown() {
     Impl &impl = *impl_;
     if (impl.closed) return;
     impl.closed = true;
-#if defined(PORTABLEKIT_HAS_SDL_AUDIO)
+#if defined(PORTABLEKIT_HAS_SDL2_AUDIO)
+    if (impl.device != 0) {
+        SDL_CloseAudioDevice(impl.device);
+        impl.device = 0;
+    }
+#elif defined(PORTABLEKIT_HAS_SDL_AUDIO)
     if (impl.stream != nullptr) {
         SDL_DestroyAudioStream(impl.stream);
         impl.stream = nullptr;
@@ -266,7 +318,9 @@ void AudioSink::shutdown() {
 void AudioSink::set_volume(float gain) {
     Impl &impl = *impl_;
     impl.gain = std::clamp(gain, 0.0f, 1.0f);
-#if defined(PORTABLEKIT_HAS_SDL_AUDIO)
+#if defined(PORTABLEKIT_HAS_SDL2_AUDIO)
+    if (impl.device != 0) std::cout << "Audio: output gain " << impl.gain << "\n";
+#elif defined(PORTABLEKIT_HAS_SDL_AUDIO)
     if (impl.stream != nullptr) {
         SDL_SetAudioStreamGain(impl.stream, impl.gain);
         std::cout << "Audio: output gain " << SDL_GetAudioStreamGain(impl.stream) << "\n";
@@ -275,7 +329,9 @@ void AudioSink::set_volume(float gain) {
 }
 
 bool AudioSink::has_device() const {
-#if defined(PORTABLEKIT_HAS_SDL_AUDIO)
+#if defined(PORTABLEKIT_HAS_SDL2_AUDIO)
+    return impl_->device != 0;
+#elif defined(PORTABLEKIT_HAS_SDL_AUDIO)
     return impl_->stream != nullptr;
 #else
     return false;
@@ -283,7 +339,11 @@ bool AudioSink::has_device() const {
 }
 
 void AudioSink::set_paused(bool paused) {
-#if defined(PORTABLEKIT_HAS_SDL_AUDIO)
+#if defined(PORTABLEKIT_HAS_SDL2_AUDIO)
+    Impl &impl = *impl_;
+    if (impl.device == 0) return;
+    SDL_PauseAudioDevice(impl.device, paused ? 1 : 0);
+#elif defined(PORTABLEKIT_HAS_SDL_AUDIO)
     Impl &impl = *impl_;
     if (impl.stream == nullptr) return;
     if (paused) SDL_PauseAudioStreamDevice(impl.stream);
@@ -335,7 +395,9 @@ void AudioSink::mix(std::uint64_t &cursor, const std::int16_t *frames, std::size
     impl.write_end = std::max(impl.write_end, cursor);
 
     // Without a device nothing drains the ring, so keep it moving here.
-#if defined(PORTABLEKIT_HAS_SDL_AUDIO)
+#if defined(PORTABLEKIT_HAS_SDL2_AUDIO)
+    const bool draining = impl.device != 0;
+#elif defined(PORTABLEKIT_HAS_SDL_AUDIO)
     const bool draining = impl.stream != nullptr;
 #else
     const bool draining = false;

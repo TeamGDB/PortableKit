@@ -458,11 +458,12 @@ inline constexpr const char *kBuildLabel = \"${PORTABLEKIT_BUILD_LABEL}\";
     if(portablekit_renderer_backend)
         target_compile_definitions(${target} PRIVATE PORTABLEKIT_HAS_RENDERER=1)
         if(portablekit_renderer_backend STREQUAL "gles")
-            target_compile_definitions(${target} PRIVATE PORTABLEKIT_GLES_RENDERER=1)
+            target_compile_definitions(${target} PRIVATE PORTABLEKIT_GLES_RENDERER=1
+                PORTABLEKIT_HAS_SDL_AUDIO=1 PORTABLEKIT_HAS_SDL2_AUDIO=1)
             target_link_libraries(${target} PRIVATE SDL2::SDL2 OpenGL::EGL ${PORTABLEKIT_GLESV2_LIBRARY})
         else()
             # The sink opens its own SDL audio subsystem, so it only needs SDL to exist.
-            target_compile_definitions(${target} PRIVATE PORTABLEKIT_HAS_SDL_AUDIO=1 PORTABLEKIT_HAS_SDL=1)
+            target_compile_definitions(${target} PRIVATE PORTABLEKIT_HAS_SDL_AUDIO=1 PORTABLEKIT_HAS_SDL3_AUDIO=1 PORTABLEKIT_HAS_SDL=1)
             add_dependencies(${target} ${target}_shaders)
             target_include_directories(${target} PRIVATE
                 "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
