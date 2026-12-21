@@ -133,6 +133,20 @@ MediaState &media() {
     return state;
 }
 
+// After sceGeDrawSync or sceGeListSync some games read the picture with the
+// CPU (a portrait cut out of the frame), so with <prefix>_READBACK_ON_SYNC the
+// framebuffer drawn to last is written back to guest memory there. It waits
+// for the GPU, so it is off unless a game needs it.
+void read_back_on_sync(Runtime &rt) {
+#if defined(PORTABLEKIT_HAS_RENDERER)
+    static const bool read_back = portablekit::env("READBACK_ON_SYNC") != nullptr;
+    if (read_back && media().renderer && media().renderer->available())
+        media().renderer->read_back_draw_target(rt.memory());
+#else
+    (void)rt;
+#endif
+}
+
 // Runs a display list: the GE state machine produces draw calls for the
 // renderer and raises the guest's signal/finish callbacks in interrupt context.
 // A GE block transfer, row by row. A source in a framebuffer the renderer drew
@@ -696,6 +710,14 @@ void register_vblank_waits(HleRegistrar &hle) {
         const std::uint64_t since = kernel().now_us() - kernel().last_vblank_us();
         kernel().finish(ctx, static_cast<std::uint32_t>(since * 286u / 16683u % 286u));
     });
+    // Lines drawn since boot: 286 for every frame shown so far, plus the
+    // current frame's. Games time their own frames with it.
+    hle.add("sceDisplay", "sceDisplayGetAccumulatedHcount", [](Runtime &, AllegrexContext &ctx) {
+        const std::uint64_t since = kernel().now_us() - kernel().last_vblank_us();
+        const std::uint64_t line = std::min<std::uint64_t>(since * 286u / 16683u, 285u);
+        trace_pacing("sceDisplayGetAccumulatedHcount");
+        kernel().finish(ctx, static_cast<std::uint32_t>(kernel().vblank_count() * 286u + line));
+    });
     hle.add("sceDisplay", "sceDisplayIsVblank", [](Runtime &, AllegrexContext &ctx) {
         log_once("display-isvblank", "[display] sceDisplayIsVblank (UNVERIFIED: no game traced yet)");
         const std::uint64_t since = kernel().now_us() - kernel().last_vblank_us();
@@ -746,14 +768,16 @@ void register_ge(HleRegistrar &hle) {
         run_ge_list(rt, arg(ctx, 0));
         kernel().finish(ctx, 0u);
     });
-    hle.add("sceGe_user", "sceGeListSync", [](Runtime &, AllegrexContext &ctx) {
+    hle.add("sceGe_user", "sceGeListSync", [](Runtime &rt, AllegrexContext &ctx) {
+        read_back_on_sync(rt);
         auto found = media().ge_lists.find(arg(ctx, 0));
         // 0 = completed, 2 = still stalled (drawing).
         const std::uint32_t state = found == media().ge_lists.end() || found->second.done ? 0u : 2u;
         kernel().finish(ctx, state);
     });
-    hle.add("sceGe_user", "sceGeDrawSync", [](Runtime &, AllegrexContext &ctx) {
+    hle.add("sceGe_user", "sceGeDrawSync", [](Runtime &rt, AllegrexContext &ctx) {
         std::erase_if(media().ge_lists, [](const auto &item) { return item.second.done; });
+        read_back_on_sync(rt);
         kernel().finish(ctx, 0u);
     });
     hle.add("sceGe_user", "sceGeBreak", [](Runtime &, AllegrexContext &ctx) { kernel().finish(ctx, 0u); });

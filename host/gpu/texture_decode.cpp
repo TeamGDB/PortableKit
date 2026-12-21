@@ -459,6 +459,7 @@ bool decode_snapshot(TextureSnapshot &snapshot, std::vector<std::uint32_t> &out)
 // Textures up to this size are keyed by all of their contents, larger ones by
 // one word in every 256 bytes.
 constexpr std::uint32_t kFullKeyBytes = 64u * 1024u;
+constexpr std::uint32_t kFullKeyBytesLinear = 512u * 1024u;
 
 std::uint64_t texture_key(const GuestMemory &memory, const TextureState &texture) {
     // Address, layout and a sample of the contents: guest textures are often
@@ -482,6 +483,10 @@ std::uint64_t texture_key(const GuestMemory &memory, const TextureState &texture
     if (indexed) {
         mix(texture.clut_address);
         mix(texture.clut_format);
+        // How the index picks its entry: the same pixels drawn through another
+        // part of the palette are another texture.
+        mix(static_cast<std::uint64_t>(texture.clut_shift) << 16u | texture.clut_mask);
+        mix(texture.clut_offset);
     }
     const std::uint32_t bits = bits_per_texel(texture.format);
     // DXT1 blocks hold half a byte per texel, DXT3 and DXT5 blocks a byte.
@@ -492,7 +497,11 @@ std::uint64_t texture_key(const GuestMemory &memory, const TextureState &texture
     if (const std::uint8_t *data = memory.raw_pointer(texture.address, static_cast<std::size_t>(size) + 3u)) {
         // <prefix>_SAMPLED_TEXTURE_KEYS=1 samples small textures too, as before.
         static const bool sampled = portablekit::env("SAMPLED_TEXTURE_KEYS") != nullptr;
-        if (size <= kFullKeyBytes && !sampled) {
+        // Unswizzled textures are the ones a game writes with the CPU (a text
+        // atlas of 512x512 CLUT4 is 128 KiB), so they are read whole up to a
+        // larger size; swizzled ones are loaded assets and keep the sample.
+        const std::uint32_t full_limit = texture.swizzled ? kFullKeyBytes : kFullKeyBytesLinear;
+        if (size <= full_limit && !sampled) {
             // Small textures are read whole: the game's text atlas gains one
             // glyph at a time, and a sample misses most of them. Four
             // independent lanes keep this cheap.
@@ -521,8 +530,22 @@ std::uint64_t texture_key(const GuestMemory &memory, const TextureState &texture
             mix(memory.load32(texture.address + offset));
         }
     }
-    if (indexed && texture.clut_address != 0u && memory.contains(texture.clut_address, 4u))
-        mix(memory.load32(texture.clut_address));
+    // The whole palette the game loaded, not its first entry: games animate
+    // water and fade markers by rewriting palette entries, and the decoded
+    // texture bakes the palette in.
+    if (indexed && texture.clut_address != 0u) {
+        const std::uint32_t palette_bytes = std::min<std::uint32_t>(
+            texture.clut_load_bytes != 0u ? texture.clut_load_bytes : 64u, 1024u * 4u);
+        if (const std::uint8_t *palette = memory.raw_pointer(texture.clut_address, palette_bytes)) {
+            for (std::uint32_t offset = 0; offset + 8u <= palette_bytes; offset += 8u) {
+                std::uint64_t word{};
+                std::memcpy(&word, palette + offset, sizeof(word));
+                mix(word);
+            }
+        } else if (memory.contains(texture.clut_address, 4u)) {
+            mix(memory.load32(texture.clut_address));
+        }
+    }
     return key;
 }
 

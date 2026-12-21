@@ -276,6 +276,10 @@ struct PipelineKey {
     // The raw vertex shader, which decodes the guest's vertex bytes, and its
     // check build (<prefix>_CHECK_GPU_DECODE).
     bool raw{};
+    // GE lines (line lists and strips, expanded to a list): a line-list
+    // pipeline, line_width pixels wide when the device has wide lines.
+    bool lines{};
+    std::uint32_t line_width{1u};
 
     auto operator<=>(const PipelineKey &) const = default;
 };
@@ -666,6 +670,7 @@ struct VulkanRenderer::Impl {
     VkExtent2D swapchain_extent{};
     // The depth buffer's format: 32-bit float where the device can render to
     // it, which desktop GPUs all can; phones may offer only 24- or 16-bit.
+    bool wide_lines{};
     VkFormat depth_format{VK_FORMAT_D32_SFLOAT};
     [[nodiscard]] VkImageAspectFlags depth_aspect() const {
         return depth_format == VK_FORMAT_D24_UNORM_S8_UINT || depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT
@@ -1072,6 +1077,9 @@ struct VulkanRenderer::Impl {
         // in pixels and pixel format (0:5650 1:5551 2:4444 3:8888).
         std::uint32_t stride{512u};
         std::uint32_t format{3u};
+        // Where the guest's depth buffer for this target lives (read_back_framebuffer).
+        std::uint32_t depth_address{};
+        std::uint32_t depth_stride{512u};
         std::uint64_t last_drawn_frame{};
         // Bumped by every draw into the target, so a copy made for sampling
         // knows when it is out of date.
@@ -1091,6 +1099,15 @@ struct VulkanRenderer::Impl {
         bool copy_valid{};
     };
     std::map<std::uint32_t, Target> targets;
+    // Depth read back with a framebuffer (<prefix>_READBACK_DEPTH): a host
+    // visible buffer the size of one target's depth image.
+    VkBuffer depth_readback{};
+    VkDeviceMemory depth_readback_memory{};
+    void *depth_readback_mapped{};
+    bool depth_readback_coherent{true};
+    VkDeviceSize depth_readback_size{};
+    bool record_depth_readback(Target &target);
+    void store_depth(GuestMemory &memory, const Target &target);
     // Write-back of the displayed framebuffer to guest VRAM (write_back_frame):
     // present() scales the target to 480x272 and copies it into a mapped
     // buffer; begin_frame(), after the frame fence, takes the pixels; the next
@@ -1117,7 +1134,32 @@ struct VulkanRenderer::Impl {
         std::uint32_t address{};
         std::uint32_t stride{};
         std::uint32_t format{};
+        int snapshot{-1};  // the full-size copy taken with it (frame_snapshots)
+        std::uint64_t snapshot_use{};
     };
+    // Full-size copies of frames written back to guest memory, each named by
+    // the hash of the guest pixels it became. A game that copies a frame with
+    // the CPU from one buffer to another (a saved screen put back behind the
+    // HUD) leaves those same pixels in the other buffer, which then takes the
+    // full-size copy instead of the guest's 480x272 pixels.
+    struct FrameSnapshot {
+        VkImage image{};
+        VkDeviceMemory memory{};
+        VkImageView view{};
+        VkExtent2D extent{};
+        std::uint64_t hash{};
+        std::uint64_t used{};
+        std::uint32_t source{};          // target copied, and its draw_serial then
+        std::uint64_t source_serial{};
+        bool valid{};
+        bool pending{};
+    };
+    std::array<FrameSnapshot, 6> frame_snapshots{};
+    std::uint64_t snapshot_clock{};
+    int take_frame_snapshot(Target &target);
+    static std::uint64_t guest_frame_hash(const GuestMemory &memory, std::uint32_t address, std::uint32_t stride,
+                                          std::uint32_t format);
+    void destroy_frame_snapshots();
     WritebackFrame writeback_ready{};     // pixels waiting in writeback_pixels
     bool writeback_has_pixels{};
     std::vector<std::uint32_t> writeback_pixels;
@@ -1733,6 +1775,12 @@ struct VulkanRenderer::Impl {
             // one, so a controller within reach does not steal a scripted run.
             const char *name = SDL_GetGamepadNameForID(id);
             if (name == nullptr || std::strcmp(name, portablekit::kInputScriptName) != 0) return;
+            // <prefix>_KEEP_REAL_PAD=1: a person plays with their own
+            // controller while a live script only captures frames.
+            if (const char *keep = portablekit::env("KEEP_REAL_PAD"); keep != nullptr && keep[0] == '1') {
+                std::cout << "[pad] keeping the real controller; the input script's pad is not used\n";
+                return;
+            }
             SDL_CloseGamepad(gamepad);
             gamepad = nullptr;
         }
@@ -2269,6 +2317,11 @@ bool VulkanRenderer::initialize(const RendererConfig &config, std::string &error
     // fault or hang. <prefix>_NO_ROBUST_BUFFERS leaves it off, as before.
     if (supported_features.robustBufferAccess == VK_TRUE && portablekit::env("NO_ROBUST_BUFFERS") == nullptr)
         enabled_features.robustBufferAccess = VK_TRUE;
+    // Lines are drawn as wide as one PSP pixel at the render scale.
+    if (supported_features.wideLines == VK_TRUE) {
+        enabled_features.wideLines = VK_TRUE;
+        impl.wide_lines = true;
+    }
     std::cout << "[render] robust buffer access " << (enabled_features.robustBufferAccess ? "on" : "off") << "\n";
     VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     device_info.pEnabledFeatures = &enabled_features;
@@ -3734,7 +3787,8 @@ bool VulkanRenderer::Impl::create_target(Target &target, std::string &error) {
                       target.color_memory, target.color_view, VK_IMAGE_ASPECT_COLOR_BIT, error))
         return false;
     if (!create_image(target_extent.width, target_extent.height, depth_format,
-                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, target.depth, target.depth_memory,
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, target.depth,
+                      target.depth_memory,
                       target.depth_view, depth_aspect(), error))
         return false;
     const std::array<VkImageView, 2> views{target.color_view, target.depth_view};
@@ -4341,6 +4395,31 @@ void VulkanRenderer::Impl::trace_framebuffer_texture(const DrawCall &call) {
         std::cout << "\n";
     }
 
+    // Every unswizzled texture read from VRAM, once per shape and target: a
+    // picture the game rendered itself, matched to a target or not.
+    {
+        static std::map<std::array<std::uint32_t, 5>, std::uint32_t> seen_vram;
+        const std::uint32_t canonical = GuestMemory::canonical(texture.address);
+        if (canonical >= 0x04000000u && canonical < 0x04200000u && !texture.swizzled && seen_vram.size() < 400u) {
+            const std::array<std::uint32_t, 5> key{texture.address, static_cast<std::uint32_t>(texture.format),
+                                                   static_cast<std::uint32_t>(texture.width) << 16u | static_cast<std::uint32_t>(texture.height), texture.buffer_width,
+                                                   call.target.color_address};
+            if (seen_vram[key]++ == 0u) {
+                const Vertex &first = call.vertices.front();
+                const Vertex &last = call.vertices.back();
+                std::cout << "[fbtex] frame " << frames << " vram texture 0x" << std::hex << texture.address
+                          << std::dec << " fmt=" << static_cast<int>(texture.format) << " " << texture.width << "x"
+                          << texture.height << " bufw=" << texture.buffer_width << " drawn to 0x" << std::hex
+                          << call.target.color_address << std::dec << " stride=" << call.target.color_stride
+                          << (call.through ? " through" : " transform") << " pos=(" << first.position[0] << ","
+                          << first.position[1] << ")-(" << last.position[0] << "," << last.position[1] << ") uv=("
+                          << first.texcoord[0] << "," << first.texcoord[1] << ")-(" << last.texcoord[0] << ","
+                          << last.texcoord[1] << ")";
+                std::cout << "\n";
+            }
+        }
+    }
+
     static std::map<std::array<std::uint32_t, 7>, std::uint32_t> seen;
     for (const auto &[address, target] : targets) {
         const std::uint64_t target_bytes =
@@ -4431,6 +4510,14 @@ bool VulkanRenderer::Impl::create_writeback(std::string &error) {
 }
 
 void VulkanRenderer::Impl::destroy_writeback() {
+    destroy_frame_snapshots();
+    if (depth_readback != VK_NULL_HANDLE) {
+        vkDestroyBuffer(device, depth_readback, nullptr);
+        vkFreeMemory(device, depth_readback_memory, nullptr);
+        depth_readback = VK_NULL_HANDLE;
+        depth_readback_mapped = nullptr;
+        depth_readback_size = 0u;
+    }
     for (FrameSlot &frame : slots) {
         if (frame.writeback.mapped != nullptr) vkUnmapMemory(device, frame.writeback.memory);
         vkDestroyBuffer(device, frame.writeback.buffer, nullptr);
@@ -4463,6 +4550,89 @@ void VulkanRenderer::Impl::collect_writeback(std::uint32_t from, bool wait) {
     writeback_has_pixels = true;
     frame.writeback_in_flight = false;
     perf::note_stall(perf::Stall::Copy, perf::Clock::now() - copy_start);
+}
+
+// Copies the target (in TRANSFER_SRC layout) into the least recently used
+// frame snapshot; store_frame() names it once the pixels reach guest memory.
+int VulkanRenderer::Impl::take_frame_snapshot(Target &target) {
+    static const bool off = portablekit::env("NO_FRAME_SNAPSHOTS") != nullptr;
+    if (off) return -1;
+    // The same drawing written back twice (a read-back, then the present)
+    // keeps the copy it already has.
+    const auto source = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&target) % 0xFFFFFFFFu);
+    for (int i = 0; i < static_cast<int>(frame_snapshots.size()); ++i) {
+        FrameSnapshot &same = frame_snapshots[static_cast<std::size_t>(i)];
+        if (same.image != VK_NULL_HANDLE && same.source_serial == target.draw_serial &&
+            same.source == source &&
+            same.extent.width == target_extent.width && same.extent.height == target_extent.height) {
+            same.pending = true;
+            same.used = ++snapshot_clock;
+            return i;
+        }
+    }
+    int chosen = -1;
+    for (int i = 0; i < static_cast<int>(frame_snapshots.size()); ++i) {
+        const FrameSnapshot &candidate = frame_snapshots[static_cast<std::size_t>(i)];
+        if (chosen < 0 || candidate.used < frame_snapshots[static_cast<std::size_t>(chosen)].used) chosen = i;
+    }
+    if (chosen < 0) return -1;
+    FrameSnapshot &snap = frame_snapshots[static_cast<std::size_t>(chosen)];
+    if (snap.image != VK_NULL_HANDLE &&
+        (snap.extent.width != target_extent.width || snap.extent.height != target_extent.height)) {
+        vkDeviceWaitIdle(device);
+        vkDestroyImageView(device, snap.view, nullptr);
+        vkDestroyImage(device, snap.image, nullptr);
+        vkFreeMemory(device, snap.memory, nullptr);
+        snap = FrameSnapshot{};
+    }
+    if (snap.image == VK_NULL_HANDLE) {
+        std::string error;
+        if (!create_image(target_extent.width, target_extent.height, VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, snap.image, snap.memory,
+                          snap.view, VK_IMAGE_ASPECT_COLOR_BIT, error))
+            return -1;
+        snap.extent = target_extent;
+    }
+    transition(command_buffer, snap.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+    region.dstSubresource = region.srcSubresource;
+    region.extent = {target_extent.width, target_extent.height, 1u};
+    vkCmdCopyImage(command_buffer, target.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap.image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
+    transition(command_buffer, snap.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    snap.valid = false;
+    snap.pending = true;
+    snap.used = ++snapshot_clock;
+    snap.source = source;
+    snap.source_serial = target.draw_serial;
+    return chosen;
+}
+
+// The visible 480x272 pixels of a guest framebuffer, hashed.
+std::uint64_t VulkanRenderer::Impl::guest_frame_hash(const GuestMemory &memory, std::uint32_t address,
+                                                     std::uint32_t stride, std::uint32_t format) {
+    const std::uint32_t bpp = framebuffer_bytes_per_pixel(format);
+    const std::uint32_t row_words = kPspWidth * bpp / 4u;
+    std::uint64_t hash = 1469598103934665603ull;
+    for (std::uint32_t y = 0; y < kPspHeight; ++y) {
+        const std::uint32_t row = address + y * stride * bpp;
+        for (std::uint32_t i = 0; i < row_words; ++i) {
+            hash ^= memory.load32(row + i * 4u);
+            hash *= 1099511628211ull;
+        }
+    }
+    return hash;
+}
+
+void VulkanRenderer::Impl::destroy_frame_snapshots() {
+    for (FrameSnapshot &snap : frame_snapshots) {
+        if (snap.image == VK_NULL_HANDLE) continue;
+        vkDestroyImageView(device, snap.view, nullptr);
+        vkDestroyImage(device, snap.image, nullptr);
+        vkFreeMemory(device, snap.memory, nullptr);
+        snap = FrameSnapshot{};
+    }
 }
 
 // Records the copy of the displayed target that write_back_frame() stores in
@@ -4514,9 +4684,11 @@ void VulkanRenderer::Impl::record_writeback(std::uint32_t address) {
         vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0u, 0u,
                              nullptr, 1u, &to_host, 0u, nullptr);
     }
+    const int snapshot = take_frame_snapshot(target);
     transition(command_buffer, target.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    frame.writeback_recorded = {address, target.stride, target.format};
+    frame.writeback_recorded = {address, target.stride, target.format, snapshot,
+                                snapshot >= 0 ? frame_snapshots[static_cast<std::size_t>(snapshot)].used : 0u};
     frame.writeback_in_flight = true;
 }
 
@@ -4722,7 +4894,8 @@ constexpr std::uint32_t kMaxPipelineKeys = 4096u;
 std::array<std::uint32_t, kPipelineKeyWords> key_words(const PipelineKey &key) {
     return {key.blend ? 1u : 0u, key.source_factor,  key.destination_factor, key.equation,
             key.depth_test ? 1u : 0u, key.depth_write ? 1u : 0u, key.depth_function, key.cull ? 1u : 0u,
-            key.cull_clockwise ? 1u : 0u, key.color_mask, key.alpha_test ? 1u : 0u, key.raw ? 1u : 0u};
+            key.cull_clockwise ? 1u : 0u, key.color_mask, key.alpha_test ? 1u : 0u,
+            (key.raw ? 1u : 0u) | (key.lines ? 2u : 0u) | (key.lines ? key.line_width << 8u : 0u)};
 }
 
 PipelineKey key_from(const std::array<std::uint32_t, kPipelineKeyWords> &words) {
@@ -4738,7 +4911,9 @@ PipelineKey key_from(const std::array<std::uint32_t, kPipelineKeyWords> &words) 
     key.cull_clockwise = words[8] != 0u;
     key.color_mask = words[9] & 0xFu;
     key.alpha_test = words[10] != 0u;
-    key.raw = words[11] != 0u;
+    key.raw = (words[11] & 1u) != 0u;
+    key.lines = (words[11] & 2u) != 0u;
+    key.line_width = std::max(1u, words[11] >> 8u);
     return key;
 }
 
@@ -4912,7 +5087,7 @@ VkPipeline VulkanRenderer::Impl::create_pipeline(const PipelineKey &key) const {
     }
 
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    assembly.topology = key.lines ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
     // The GE viewport and scissor change per draw, so they are dynamic state.
     VkPipelineViewportStateCreateInfo viewport_state{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -4928,7 +5103,7 @@ VkPipeline VulkanRenderer::Impl::create_pipeline(const PipelineKey &key) const {
     raster.polygonMode = VK_POLYGON_MODE_FILL;
     raster.cullMode = key.cull ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
     raster.frontFace = key.cull_clockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    raster.lineWidth = 1.0f;
+    raster.lineWidth = key.lines ? static_cast<float>(key.line_width) : 1.0f;
 
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -5821,7 +5996,56 @@ void VulkanRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
     static const bool no_lighting = portablekit::env("NO_LIGHTING") != nullptr;
     static const bool no_fog = no_lighting || portablekit::env("NO_FOG") != nullptr;
     const bool lit = call.lighting_enabled && !no_lighting && !call.through && !call.clear_mode;
-    const bool use_material_color = !no_material_color && !call.has_vertex_color && !call.lighting_enabled;
+    // Lighting never applies to through-mode vertices, so a through draw
+    // without vertex colours takes the material colour even with the
+    // lighting enable left on (a black backdrop drawn that way came out white).
+    const bool use_material_color =
+        !no_material_color && !call.has_vertex_color && (!call.lighting_enabled || call.through);
+    // Generated texture coordinates (texture map modes 1 and 2), computed
+    // here: the draw is decoded on the CPU and the UV transform left out.
+    const std::uint32_t map_mode =
+        call.texture.enabled && !call.through && !call.clear_mode ? call.texture.map_mode : 0u;
+    const auto normalized = [](std::array<float, 3> v) {
+        const float length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (length > 0.0f)
+            for (float &c : v) c /= length;
+        return v;
+    };
+    const auto generate_uv = [&](const Vertex &vertex, float &u, float &v) {
+        const std::array<float, 16> &m = call.texture_matrix;  // column-major, M * v
+        if (map_mode == 1u) {
+            std::array<float, 3> source{};
+            switch (call.texture.projection_source) {
+            case 0u: source = {vertex.position[0], vertex.position[1], vertex.position[2]}; break;
+            case 1u: source = {vertex.texcoord[0], vertex.texcoord[1], 0.0f}; break;
+            case 2u: source = normalized({vertex.normal[0], vertex.normal[1], vertex.normal[2]}); break;
+            default: source = {vertex.normal[0], vertex.normal[1], vertex.normal[2]}; break;
+            }
+            float t[3]{};
+            for (int row = 0; row < 3; ++row)
+                t[row] = m[0 * 4 + row] * source[0] + m[1 * 4 + row] * source[1] + m[2 * 4 + row] * source[2] +
+                         m[3 * 4 + row];
+            const float w = std::abs(t[2]) > 1e-6f ? t[2] : 1.0f;
+            u = t[0] / w;
+            v = t[1] / w;
+        } else {
+            // Shade mapping: the normal in world space against the directions
+            // of the two chosen lights, each dot product mapped to [0, 1].
+            const std::array<float, 16> &world = call.world;
+            std::array<float, 3> n{};
+            for (int row = 0; row < 3; ++row)
+                n[static_cast<std::size_t>(row)] = world[0 * 4 + row] * vertex.normal[0] +
+                                                   world[1 * 4 + row] * vertex.normal[1] +
+                                                   world[2 * 4 + row] * vertex.normal[2];
+            n = normalized(n);
+            const auto shade = [&](std::uint32_t light) {
+                const std::array<float, 3> l = normalized(call.lighting.lights[light & 3u].position);
+                return (1.0f + l[0] * n[0] + l[1] * n[1] + l[2] * n[2]) * 0.5f;
+            };
+            u = shade(call.texture.shade_light_u);
+            v = shade(call.texture.shade_light_v);
+        }
+    };
     const auto to_gpu = [&](const Vertex &vertex) {
         GpuVertex out{};
         out.x = vertex.position[0];
@@ -5829,6 +6053,7 @@ void VulkanRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
         out.z = vertex.position[2];
         out.u = vertex.texcoord[0];
         out.v = vertex.texcoord[1];
+        if (map_mode != 0u) generate_uv(vertex, out.u, out.v);
         out.color = use_material_color ? call.material_color : vertex.color;
         out.nx = vertex.normal[0];
         out.ny = vertex.normal[1];
@@ -5865,6 +6090,7 @@ void VulkanRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
     static const bool legacy_vertices = portablekit::env("NO_DIRECT_VERTICES") != nullptr;
     static const bool check_direct = portablekit::env("CHECK_DIRECT_VERTICES") != nullptr;
     const bool direct = raw || !legacy_vertices && !perf::alternate_off(perf::NewPath::Direct) && !call.through &&
+                        map_mode == 0u &&
                         (call.primitive == PrimitiveType::Triangles ||
                          call.primitive == PrimitiveType::TriangleStrip ||
                          call.primitive == PrimitiveType::TriangleFan) &&
@@ -5919,8 +6145,20 @@ void VulkanRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
                 push_vertex(bottom_left);
             }
             break;
+        case PrimitiveType::Lines:
+            for (std::size_t i = 0; i + 1u < count; i += 2u) {
+                push_vertex(vertex_at(i));
+                push_vertex(vertex_at(i + 1u));
+            }
+            break;
+        case PrimitiveType::LineStrip:
+            for (std::size_t i = 0; i + 1u < count; ++i) {
+                push_vertex(vertex_at(i));
+                push_vertex(vertex_at(i + 1u));
+            }
+            break;
         default:
-            return false;  // points and lines are not drawn yet
+            return false;  // points are not drawn yet
         }
         return true;
     };
@@ -6402,10 +6640,22 @@ void VulkanRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
             ((call.blend.fixed_source + call.blend.fixed_destination) & 0x00FFFFFFu) == 0x00FFFFFFu)
             key.destination_factor = kFactorInverseConstant;
         key.equation = call.blend.equation;
-        key.depth_test = call.depth.test_enabled && !call.through;
+        // Through-mode draws are depth tested on the GE as well, against their
+        // vertices' raw 16-bit z (the shader maps it to [0, 1] over the full
+        // depth range). A game can draw its 3D characters first and a 2D
+        // backdrop after them that the depth test keeps behind them.
+        // <prefix>_NO_THROUGH_DEPTH skips the test for through draws, as before.
+        static const bool no_through_depth = portablekit::env("NO_THROUGH_DEPTH") != nullptr;
+        key.depth_test = call.depth.test_enabled && (!call.through || !no_through_depth);
         key.depth_write = call.depth.write_enabled;
         key.depth_function = call.depth.function;
         key.cull = call.culling_enabled && !call.through && call.primitive != PrimitiveType::Sprites;
+        if (call.primitive == PrimitiveType::Lines || call.primitive == PrimitiveType::LineStrip) {
+            key.lines = true;
+            key.cull = false;
+            if (impl.wide_lines)
+                key.line_width = std::max(1u, impl.target_extent.height / kPspHeight);
+        }
         key.cull_clockwise = call.cull_clockwise;
     }
     // Matches texture_params.w below: without an alpha test the pipeline's
@@ -6413,7 +6663,7 @@ void VulkanRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
     // that tests alpha for every draw, as before.
     static const bool no_alpha_variants = portablekit::env("NO_ALPHA_VARIANTS") != nullptr;
     key.alpha_test = no_alpha_variants || perf::alternate_off(perf::NewPath::Alpha) ||
-                     (!call.clear_mode && call.alpha_test.enabled && call.alpha_test.function != 0u);
+                     (!call.clear_mode && call.alpha_test.enabled && call.alpha_test.function != 1u);
     key.raw = raw;
     // Escape hatch for bisecting "nothing is visible" reports.
     static const bool no_cull = portablekit::env("NO_CULL") != nullptr;
@@ -6436,17 +6686,22 @@ void VulkanRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
     const float wrap_flags = no_texture_clamp ? 0.0f
                                               : (call.texture.wrap_s != 0u ? 2.0f : 0.0f) +
                                                     (call.texture.wrap_t != 0u ? 4.0f : 0.0f);
-    push.texture_params = {call.texture.enabled ? 1.0f + wrap_flags : 0.0f, static_cast<float>(call.texture.function),
+    // The texture function with its TCC and colour-doubling bits (ge.frag).
+    const float texture_function = static_cast<float>(call.texture.function | (call.texture.alpha_from_texture ? 8u : 0u) |
+                                                      (call.texture.color_double ? 16u : 0u));
+    push.texture_params = {call.texture.enabled ? 1.0f + wrap_flags : 0.0f, texture_function,
                            static_cast<float>(call.alpha_test.enabled ? call.alpha_test.reference : 0u),
-                           static_cast<float>(call.alpha_test.enabled ? call.alpha_test.function : 0u)};
+                           static_cast<float>(call.alpha_test.enabled ? call.alpha_test.function : 1u)};  // 1: always
     // Through-mode texture coordinates are in texels, transformed ones in [0,1].
     push.uv_transform = call.through && call.texture.width != 0u
                             ? std::array<float, 4>{1.0f / static_cast<float>(call.texture.width),
                                                    1.0f / static_cast<float>(call.texture.height), 0.0f, 0.0f}
                             : std::array<float, 4>{call.texture.scale_u, call.texture.scale_v, call.texture.offset_u,
                                                    call.texture.offset_v};
+    if (call.texture.enabled && !call.through && call.texture.map_mode != 0u)
+        push.uv_transform = {1.0f, 1.0f, 0.0f, 0.0f};  // generated coordinates (to_gpu)
 
-    if (call.clear_mode) push.texture_params = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (call.clear_mode) push.texture_params = {0.0f, 0.0f, 0.0f, 1.0f};  // untextured, alpha test always
 
     static const bool trace_fb = portablekit::env("TRACE_FB_TEXTURES") != nullptr;
     if (trace_fb && call.texture.enabled && !call.clear_mode) impl.trace_framebuffer_texture(call);
@@ -6475,6 +6730,91 @@ void VulkanRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
                                  (uv[3] * height + static_cast<float>(source.y)) / static_cast<float>(kPspHeight)};
         } else {
             texture_descriptor = impl.texture_descriptor(memory, call);
+        }
+    }
+
+    // The game copied a picture into this framebuffer with the CPU since it was
+    // last drawn (a saved screen put back behind the HUD): the target keeps
+    // what the GPU drew, so load the guest pixels into it before drawing on.
+    // <prefix>_NO_CPU_FB_RELOAD turns it off.
+    {
+        static const bool no_reload = portablekit::env("NO_CPU_FB_RELOAD") != nullptr;
+        const auto found = impl.targets.find(call.target.color_address);
+        if (!no_reload && found != impl.targets.end() && found->second.initialized &&
+            !found->second.guest_words.empty() && found->second.last_drawn_frame != impl.frames &&
+            found->second.stride >= kPspWidth && found->second.format == call.target.color_format) {
+            Impl::Target &old = found->second;
+            const std::uint32_t base = call.target.color_address;
+            std::size_t changed = 0u;
+            for (std::size_t i = 0; i < old.guest_words.size(); ++i) {
+                const std::uint32_t word_address = base + static_cast<std::uint32_t>(i) * 256u;
+                if (memory.contains(word_address, 4u) && memory.load32(word_address) != old.guest_words[i]) ++changed;
+            }
+            if (changed * 4u > old.guest_words.size()) {
+                const std::uint32_t format = old.format;
+                const std::uint32_t stride = old.stride;
+                const std::uint32_t bpp = framebuffer_bytes_per_pixel(format);
+                std::vector<std::uint32_t> pixels(static_cast<std::size_t>(kPspWidth) * kPspHeight);
+                for (std::uint32_t y = 0; y < kPspHeight; ++y)
+                    for (std::uint32_t x = 0; x < kPspWidth; ++x) {
+                        const std::uint32_t at = base + (y * stride + x) * bpp;
+                        std::uint32_t out = 0u;
+                        if (bpp == 4u) {
+                            out = memory.load32(at);
+                        } else {
+                            const std::uint32_t word = memory.load32(at & ~3u);
+                            const std::uint32_t v = (at & 2u) != 0u ? (word >> 16u) : (word & 0xFFFFu);
+                            std::uint32_t r = 0u, g = 0u, b = 0u, a = 255u;
+                            if (format == 0u) {
+                                r = (v & 31u) << 3u; g = ((v >> 5u) & 63u) << 2u; b = ((v >> 11u) & 31u) << 3u;
+                                r |= r >> 5u; g |= g >> 6u; b |= b >> 5u;
+                            } else if (format == 1u) {
+                                r = (v & 31u) << 3u; g = ((v >> 5u) & 31u) << 3u; b = ((v >> 10u) & 31u) << 3u;
+                                r |= r >> 5u; g |= g >> 5u; b |= b >> 5u; a = (v & 0x8000u) != 0u ? 255u : 0u;
+                            } else {
+                                r = (v & 15u) * 17u; g = ((v >> 4u) & 15u) * 17u; b = ((v >> 8u) & 15u) * 17u;
+                                a = ((v >> 12u) & 15u) * 17u;
+                            }
+                            out = r | g << 8u | b << 16u | a << 24u;
+                        }
+                        pixels[static_cast<std::size_t>(y) * kPspWidth + x] = out;
+                    }
+                static const bool trace_reload = portablekit::env("TRACE_CPU_FB_RELOAD") != nullptr;
+                // The same pixels as a frame written back earlier: take that
+                // frame at full size.
+                const std::uint64_t hash = Impl::guest_frame_hash(memory, base, stride, format);
+                Impl::FrameSnapshot *match = nullptr;
+                for (Impl::FrameSnapshot &snap : impl.frame_snapshots)
+                    if (snap.valid && snap.hash == hash && snap.extent.width == impl.target_extent.width &&
+                        snap.extent.height == impl.target_extent.height)
+                        match = &snap;
+                if (trace_reload)
+                    std::cout << "[fbreload] frame " << impl.frames << " target 0x" << std::hex << base << std::dec
+                              << " " << changed << "/" << old.guest_words.size() << " words changed, "
+                              << (match != nullptr ? "full size" : "480x272") << " hash " << std::hex << hash
+                              << std::dec << "\n";
+                if (match != nullptr) {
+                    if (!impl.recording) begin_frame();
+                    impl.end_pass();
+                    Impl::Target &into = impl.targets.at(base);
+                    impl.transition(impl.command_buffer, into.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    VkImageCopy region{};
+                    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+                    region.dstSubresource = region.srcSubresource;
+                    region.extent = {impl.target_extent.width, impl.target_extent.height, 1u};
+                    vkCmdCopyImage(impl.command_buffer, match->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   into.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
+                    impl.transition(impl.command_buffer, into.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                    match->used = ++impl.snapshot_clock;
+                    ++into.draw_serial;
+                } else {
+                    upload_frame(base, reinterpret_cast<const std::uint8_t *>(pixels.data()), kPspWidth,
+                                 kPspHeight, kPspWidth);
+                }
+                impl.snapshot_guest_words(memory, base, impl.targets.at(base));
+            }
         }
     }
 
@@ -6508,8 +6848,22 @@ void VulkanRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
             drawn.stride != call.target.color_stride || drawn.format != call.target.color_format;
         drawn.stride = call.target.color_stride;
         drawn.format = call.target.color_format;
+        drawn.depth_address = call.target.depth_address;
+        drawn.depth_stride = call.target.depth_stride;
         if (layout_changed || drawn.guest_words.empty() || drawn.last_drawn_frame != impl.frames)
             impl.snapshot_guest_words(memory, call.target.color_address, drawn);
+        static const bool trace_targets = portablekit::env("TRACE_FB_TEXTURES") != nullptr;
+        if (trace_targets) {
+            static std::map<std::array<std::uint32_t, 3>, std::uint32_t> seen_targets;
+            const std::array<std::uint32_t, 3> key{call.target.color_address, call.target.color_stride,
+                                                   call.target.color_format};
+            if (seen_targets.size() < 200u && seen_targets[key]++ == 0u)
+                std::cout << "[fbtex] frame " << impl.frames << " target 0x" << std::hex
+                          << call.target.color_address << std::dec << " stride=" << call.target.color_stride
+                          << " fmt=" << call.target.color_format << (call.through ? " through" : " transform")
+                          << " first pos=(" << call.vertices.front().position[0] << ","
+                          << call.vertices.front().position[1] << ")\n";
+        }
         drawn.last_drawn_frame = impl.frames;
         drawn.draw_serial = ++impl.target_draw_counter;
     }
@@ -6700,6 +7054,138 @@ void VulkanRenderer::write_back_frame(GuestMemory &memory) {
     perf::note_stall(perf::Stall::Store, perf::Clock::now() - store_start);
 }
 
+bool VulkanRenderer::Impl::record_depth_readback(Target &target) {
+    const VkFormat format = depth_format;
+    if (format != VK_FORMAT_D32_SFLOAT && format != VK_FORMAT_X8_D24_UNORM_PACK32 &&
+        format != VK_FORMAT_D24_UNORM_S8_UINT && format != VK_FORMAT_D16_UNORM)
+        return false;
+    const VkDeviceSize texel = format == VK_FORMAT_D16_UNORM ? 2u : 4u;
+    const VkDeviceSize size = static_cast<VkDeviceSize>(target_extent.width) * target_extent.height * texel;
+    if (depth_readback_size < size) {
+        if (depth_readback != VK_NULL_HANDLE) {
+            vkDeviceWaitIdle(device);
+            vkDestroyBuffer(device, depth_readback, nullptr);
+            vkFreeMemory(device, depth_readback_memory, nullptr);
+            depth_readback = VK_NULL_HANDLE;
+            depth_readback_size = 0u;
+        }
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = size;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (vkCreateBuffer(device, &info, nullptr, &depth_readback) != VK_SUCCESS) return false;
+        VkMemoryRequirements requirements{};
+        vkGetBufferMemoryRequirements(device, depth_readback, &requirements);
+        VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocate.allocationSize = requirements.size;
+        // Read by the CPU at every read-back: cached memory, as the colour
+        // write-back prefers, or reading it costs far more than the copy.
+        allocate.memoryTypeIndex = UINT32_MAX;
+        {
+            VkPhysicalDeviceMemoryProperties properties{};
+            vkGetPhysicalDeviceMemoryProperties(physical_device, &properties);
+            for (std::uint32_t type = 0; type < properties.memoryTypeCount; ++type) {
+                const VkMemoryPropertyFlags flags = properties.memoryTypes[type].propertyFlags;
+                if ((requirements.memoryTypeBits & (1u << type)) != 0u &&
+                    (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u &&
+                    (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u) {
+                    allocate.memoryTypeIndex = type;
+                    depth_readback_coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
+                    break;
+                }
+            }
+        }
+        if (allocate.memoryTypeIndex == UINT32_MAX) {
+            allocate.memoryTypeIndex =
+                find_memory_type(requirements.memoryTypeBits,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            depth_readback_coherent = true;
+        }
+        if (vkAllocateMemory(device, &allocate, nullptr, &depth_readback_memory) != VK_SUCCESS) {
+            vkDestroyBuffer(device, depth_readback, nullptr);
+            depth_readback = VK_NULL_HANDLE;
+            return false;
+        }
+        vkBindBufferMemory(device, depth_readback, depth_readback_memory, 0u);
+        vkMapMemory(device, depth_readback_memory, 0u, VK_WHOLE_SIZE, 0u, &depth_readback_mapped);
+        depth_readback_size = size;
+    }
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = target.depth;
+    barrier.subresourceRange = {depth_aspect(), 0u, 1u, 0u, 1u};
+    vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u,
+                         0u, nullptr, 0u, nullptr, 1u, &barrier);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u};
+    region.imageExtent = {target_extent.width, target_extent.height, 1u};
+    vkCmdCopyImageToBuffer(command_buffer, target.depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, depth_readback, 1u,
+                           &region);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, 0u,
+                         0u, nullptr, 0u, nullptr, 1u, &barrier);
+    return true;
+}
+
+// The depth image, sampled at the centre of each PSP pixel, as the GE's
+// 16-bit depth (the shader maps depth as z / 65535) at the guest's address.
+void VulkanRenderer::Impl::store_depth(GuestMemory &memory, const Target &target) {
+    if (depth_readback_mapped == nullptr) return;
+    if (!depth_readback_coherent) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = depth_readback_memory;
+        range.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(device, 1u, &range);
+    }
+    const std::uint32_t width = target_extent.width;
+    const std::uint32_t height = target_extent.height;
+    const std::uint32_t stride = target.depth_stride == 0u ? 512u : target.depth_stride;
+    std::uint8_t *out = memory.raw_pointer(target.depth_address, stride * kPspHeight * 2u);
+    if (out == nullptr) return;
+    for (std::uint32_t y = 0; y < kPspHeight; ++y) {
+        const std::uint32_t sy = std::min(height - 1u, (2u * y + 1u) * height / (2u * kPspHeight));
+        for (std::uint32_t x = 0; x < kPspWidth; ++x) {
+            const std::uint32_t sx = std::min(width - 1u, (2u * x + 1u) * width / (2u * kPspWidth));
+            const std::size_t index = static_cast<std::size_t>(sy) * width + sx;
+            float depth = 0.0f;
+            if (depth_format == VK_FORMAT_D32_SFLOAT) {
+                std::memcpy(&depth, static_cast<const std::uint8_t *>(depth_readback_mapped) + index * 4u, 4u);
+            } else if (depth_format == VK_FORMAT_D16_UNORM) {
+                std::uint16_t raw{};
+                std::memcpy(&raw, static_cast<const std::uint8_t *>(depth_readback_mapped) + index * 2u, 2u);
+                depth = static_cast<float>(raw) / 65535.0f;
+            } else {
+                std::uint32_t raw{};
+                std::memcpy(&raw, static_cast<const std::uint8_t *>(depth_readback_mapped) + index * 4u, 4u);
+                depth = static_cast<float>(raw & 0x00FFFFFFu) / 16777215.0f;
+            }
+            const auto value = static_cast<std::uint16_t>(std::lround(std::clamp(depth, 0.0f, 1.0f) * 65535.0f));
+            std::uint8_t *pixel = out + (static_cast<std::size_t>(y) * stride + x) * 2u;
+            pixel[0] = static_cast<std::uint8_t>(value & 0xFFu);
+            pixel[1] = static_cast<std::uint8_t>(value >> 8u);
+        }
+    }
+    static const bool trace = portablekit::env("TRACE_FB_TEXTURES") != nullptr;
+    if (trace)
+        std::cout << "[fbtex] depth of 0x" << std::hex << GuestMemory::canonical(target.depth_address) << std::dec
+                  << " read back\n";
+}
+
+std::uint32_t VulkanRenderer::draw_target() const noexcept { return impl_->current_target; }
+
+
+void VulkanRenderer::read_back_draw_target(GuestMemory &memory) {
+    if (!impl_->ready || impl_->current_target == 0u) return;
+    read_back_framebuffer(impl_->current_target, memory);
+}
+
 void VulkanRenderer::read_back_framebuffer(std::uint32_t source, GuestMemory &memory) {
     Impl &impl = *impl_;
     static const bool disabled = portablekit::env("NO_FB_TEXTURES") != nullptr;
@@ -6721,6 +7207,11 @@ void VulkanRenderer::read_back_framebuffer(std::uint32_t source, GuestMemory &me
     if (!impl.recording) begin_frame();
     impl.end_pass();
     impl.record_writeback(found);
+    // Some games read the depth buffer too, as a mask of what they drew
+    // (through its VRAM mirror). <prefix>_READBACK_DEPTH copies it as well.
+    static const bool read_depth = portablekit::env("READBACK_DEPTH") != nullptr;
+    Impl::Target &found_target = impl.targets.at(found);
+    const bool depth_recorded = read_depth && found_target.depth_address != 0u && impl.record_depth_readback(found_target);
     Impl::FrameSlot &frame = impl.slots[impl.slot];
     if (!frame.writeback_in_flight) return;
     // Run everything recorded so far and carry on recording afterwards.
@@ -6765,13 +7256,14 @@ void VulkanRenderer::read_back_framebuffer(std::uint32_t source, GuestMemory &me
     const perf::Clock::time_point store_start = perf::Clock::now();
     perf::note_stall(perf::Stall::Copy, store_start - copy_start);
     impl.store_frame(memory, frame.writeback_recorded, pixels.data());
+    if (depth_recorded) impl.store_depth(memory, found_target);
     perf::note_stall(perf::Stall::Store, perf::Clock::now() - store_start);
     // A write-back still waiting from an earlier frame is older than this one.
     if (impl.writeback_ready.address == found) impl.writeback_has_pixels = false;
     static const bool trace = portablekit::env("TRACE_FB_TEXTURES") != nullptr;
     if (trace)
         std::cout << "[fbtex] frame " << impl.frames << " read framebuffer 0x" << std::hex << found << std::dec
-                  << " back for a block transfer\n";
+                  << " back to guest memory\n";
 }
 
 namespace {
@@ -6822,10 +7314,31 @@ void store_rows(std::uint8_t *out, std::uint32_t stride, std::uint32_t format, c
 void VulkanRenderer::Impl::store_frame(GuestMemory &memory, const WritebackFrame &frame,
                                        const std::uint32_t *pixels) {
     Impl &impl = *this;
+    // Once the pixels are in guest memory, the snapshot taken with them is
+    // named by their hash (take_frame_snapshot()).
+    struct NameSnapshot {
+        Impl &impl;
+        GuestMemory &memory;
+        const WritebackFrame &frame;
+        bool stored{};
+        ~NameSnapshot() {
+            if (frame.snapshot < 0) return;
+            FrameSnapshot &snap = impl.frame_snapshots[static_cast<std::size_t>(frame.snapshot)];
+            if (snap.used != frame.snapshot_use) return;
+            snap.pending = false;
+            snap.valid = stored;
+            if (stored) snap.hash = guest_frame_hash(memory, frame.address, frame.stride, frame.format);
+            static const bool trace = portablekit::env("TRACE_CPU_FB_RELOAD") != nullptr;
+            if (trace)
+                std::cout << "[fbsnap] frame " << impl.frames << " 0x" << std::hex << frame.address << " slot "
+                          << frame.snapshot << " hash " << snap.hash << std::dec << "\n";
+        }
+    } name_snapshot{impl, memory, frame};
     const std::uint32_t bytes_per_pixel = framebuffer_bytes_per_pixel(frame.format);
     const std::size_t bytes = static_cast<std::size_t>(frame.stride) * kPspHeight * bytes_per_pixel;
     std::uint8_t *out = memory.raw_pointer(frame.address, bytes);
     if (out == nullptr) return;
+    name_snapshot.stored = frame.stride >= kPspWidth;
     // <prefix>_NO_FAST_STORE converts pixel by pixel into guest memory, as
     // before, instead of a whole row at a time into a buffer the compiler can
     // vectorise; the bytes written are the same.

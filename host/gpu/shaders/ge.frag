@@ -43,16 +43,26 @@ void main() {
             if ((flags & 4) != 0) uv.y = clamp(uv.y, half_texel.y, 1.0 - half_texel.y);
         }
         vec4 texel = texture(guest_texture, uv);
-        int function = int(push.texture_params.y + 0.5);
+        // texture_params.y: the GE's texture function (bits 0-2), whether
+        // alpha comes from the texture (TCC, bit 3) and colour doubling (bit 4).
+        int packed = int(push.texture_params.y + 0.5);
+        int function = packed & 7;
+        bool texture_alpha = (packed & 8) != 0;
+        bool doubled = (packed & 16) != 0;
+        float alpha = texture_alpha ? color.a * texel.a : color.a;
         if (function == 0) {          // modulate
-            color *= texel;
+            color = vec4(color.rgb * texel.rgb, alpha);
         } else if (function == 1) {   // decal
-            color = vec4(mix(color.rgb, texel.rgb, texel.a), color.a);
+            color = vec4(mix(color.rgb, texel.rgb, texture_alpha ? texel.a : 1.0), color.a);
         } else if (function == 2) {   // blend
-            color = vec4(mix(color.rgb, texel.rgb, texel.rgb), color.a * texel.a);
-        } else {                      // replace and everything else
-            color = texel;
+            color = vec4(mix(color.rgb, texel.rgb, texel.rgb), alpha);
+        } else if (function == 4) {   // add
+            color = vec4(color.rgb + texel.rgb, alpha);
+        } else {                      // replace and the reserved functions
+            color = vec4(texel.rgb, texture_alpha ? texel.a : color.a);
         }
+        if (doubled) color.rgb *= 2.0;
+        color.rgb = min(color.rgb, vec3(1.0));
     }
 
     // A separate specular term is added after texturing, then fog blends
@@ -69,7 +79,10 @@ void main() {
     float reference = push.texture_params.z / 255.0;
     float alpha = color.a;
     bool passed = true;
-    if (alpha_function == 1) passed = false;                     // never
+    // GE comparisons: 0 never, 1 always, then equal, not equal, less,
+    // less or equal, greater, greater or equal.
+    if (alpha_function == 0) passed = false;                     // never
+    else if (alpha_function == 1) passed = true;                 // always
     else if (alpha_function == 2) passed = abs(alpha - reference) < 0.002;
     else if (alpha_function == 3) passed = abs(alpha - reference) >= 0.002;
     else if (alpha_function == 4) passed = alpha < reference;
