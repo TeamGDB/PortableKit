@@ -387,7 +387,8 @@ VertexFormat vertex_format(std::uint32_t vertex_type) noexcept {
 }
 
 std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, std::uint32_t vertex_type,
-                              std::uint32_t count, std::vector<Vertex> &out, const float *bone_matrices) {
+                              std::uint32_t count, std::vector<Vertex> &out, const float *bone_matrices,
+                              const float *morph_weights) {
     // Field order is weights, texcoords, color, normal, position; every field is
     // aligned to its component size and the vertex to the largest of them.
     const std::uint32_t texcoord_type = vertex_type & 3u;
@@ -497,10 +498,8 @@ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, 
         }
     };
 
-    out.clear();
-    out.reserve(count);
-    for (std::uint32_t i = 0; i < count; ++i) {
-        const std::uint32_t base = address + i * stride;
+    // One morph target's fields, read from `base`.
+    const auto read_target = [&](std::uint32_t base) {
         Vertex vertex{};
         if (texcoord_offset != 0xFFFFFFFFu) {
             // Texture coordinates are unsigned; reading them signed wrapped the
@@ -537,6 +536,51 @@ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, 
                 if (through && axis == 2u && position_type == 2u)
                     value = static_cast<float>(load16(base + position_offset + axis * component));
                 vertex.position[axis] = value * scale;
+            }
+        }
+        return vertex;
+    };
+
+    // A vertex type with several morph targets stores them one after another,
+    // and the GE blends every field by the MORPH_WEIGHT registers. Reading only
+    // the first target froze morph-animated meshes (Hot Shots Golf's water).
+    const std::uint32_t target_stride = stride / morph_count;
+    const bool morphing = morph_count > 1u && morph_weights != nullptr;
+    out.clear();
+    out.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint32_t base = address + i * stride;
+        Vertex vertex{};
+        if (!morphing) {
+            vertex = read_target(base);
+        } else {
+            std::array<float, 3> position{};
+            std::array<float, 3> normal{};
+            std::array<float, 2> texcoord{};
+            std::array<float, 4> color{};
+            for (std::uint32_t target = 0; target < morph_count; ++target) {
+                const float weight = morph_weights[target];
+                if (weight == 0.0f) continue;
+                const Vertex part = read_target(base + target * target_stride);
+                for (std::uint32_t axis = 0; axis < 3u; ++axis) {
+                    position[axis] += weight * part.position[axis];
+                    normal[axis] += weight * part.normal[axis];
+                }
+                texcoord[0] += weight * part.texcoord[0];
+                texcoord[1] += weight * part.texcoord[1];
+                for (std::uint32_t channel = 0; channel < 4u; ++channel)
+                    color[channel] += weight * static_cast<float>((part.color >> (channel * 8u)) & 0xFFu);
+            }
+            vertex.position = {position[0], position[1], position[2], 1.0f};
+            vertex.normal = normal;
+            vertex.texcoord = texcoord;
+            if (color_offset != 0xFFFFFFFFu) {
+                std::uint32_t packed = 0u;
+                for (std::uint32_t channel = 0; channel < 4u; ++channel) {
+                    const float value = std::clamp(color[channel], 0.0f, 255.0f);
+                    packed |= static_cast<std::uint32_t>(value + 0.5f) << (channel * 8u);
+                }
+                vertex.color = packed;
             }
         }
         if (skinned) {
@@ -616,6 +660,10 @@ void GeState::handle_command(const GuestMemory &memory, std::uint32_t command, s
     // Addresses in a display list are relative: BASE supplies four high bits and
     // OFFSET_ADDR is added on top of them. Conflating the two — and letting
     // OFFSET_ADDR overwrite BASE — produced pointers into nowhere.
+    case 0x2Cu: case 0x2Du: case 0x2Eu: case 0x2Fu:
+    case 0x30u: case 0x31u: case 0x32u: case 0x33u:
+        morph_weights_[command - 0x2Cu] = decode_float24(data);
+        break;
     case kVertexAddress: vertex_address_ = relative_address(data); break;
     case kIndexAddress: index_address_ = relative_address(data); break;
     case kBase: base_extended_ = (data & 0x000F0000u) << 8u; break;
@@ -699,6 +747,15 @@ void GeState::handle_command(const GuestMemory &memory, std::uint32_t command, s
     case kTextureFunction:
         texture_.function = data & 7u;
         texture_.alpha_from_texture = ((data >> 8u) & 1u) != 0u;
+        texture_.color_double = ((data >> 16u) & 1u) != 0u;
+        break;
+    case 0xC0u:  // texture map mode
+        texture_.map_mode = data & 3u;
+        texture_.projection_source = (data >> 8u) & 3u;
+        break;
+    case 0xC1u:  // shade mapping lights
+        texture_.shade_light_u = data & 3u;
+        texture_.shade_light_v = (data >> 8u) & 3u;
         break;
     case kTexScaleU: texture_.scale_u = decode_float24(data); break;
     case kTexScaleV: texture_.scale_v = decode_float24(data); break;
@@ -1069,7 +1126,8 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
                            primitive == PrimitiveType::TriangleFan;
     const bool one_morph = ((vertex_type_ >> 18u) & 7u) == 0u;
     const bool positioned = ((vertex_type_ >> 7u) & 3u) != 0u;
-    if (raw_vertices_ && !call.through && triangles && one_morph && positioned && vertex_count != 0u) {
+    if (raw_vertices_ && !call.through && triangles && one_morph && positioned && vertex_count != 0u &&
+        !(texture_.enabled && texture_.map_mode != 0u)) {
         call.raw_vertices = memory.raw_pointer(first_address, static_cast<std::size_t>(probe) * vertex_count);
         if (call.raw_vertices != nullptr) {
             call.raw_count = vertex_count;
@@ -1080,7 +1138,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
     }
     if (call.raw_vertices == nullptr || raw_also_decoded_)
         stride = decode_vertices(memory, first_address, vertex_type_, vertex_count, call.vertices,
-                                 bone_matrices_.data());
+                                 bone_matrices_.data(), morph_weights_.data());
     if (split) perf::add_split(perf::Split::Decode, perf::split_ticks() - split_start);
     if (stride == 0u || (call.vertices.empty() && call.raw_vertices == nullptr)) return;
     // A prim leaves VADDR/IADDR alone but advances the pointer it consumed, so
@@ -1269,7 +1327,8 @@ void GeState::draw_patch(const GuestMemory &memory, std::uint32_t command, std::
     const std::uint32_t first_address = vertex_address_ + lowest * probe;
     const std::uint32_t decoded = highest - lowest + 1u;
     if (!memory.contains(first_address, static_cast<std::size_t>(probe) * decoded)) return;
-    const std::uint32_t stride = decode_vertices(memory, first_address, vertex_type_, decoded, points, bone_matrices_.data());
+    const std::uint32_t stride = decode_vertices(memory, first_address, vertex_type_, decoded, points, bone_matrices_.data(),
+                                                  morph_weights_.data());
     if (stride == 0u || points.size() < decoded) return;
     if (index_type != 0u && index_address_ != 0u) index_address_ += count * index_size;
     else vertex_address_ += stride * count;

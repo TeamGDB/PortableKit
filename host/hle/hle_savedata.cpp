@@ -19,6 +19,8 @@
 #include "psprecomp/common.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <system_error>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -61,6 +63,10 @@ constexpr std::uint32_t kSecureVersion = 0x5ECu;
 // LIST: a pointer to {maxCount, resultCount, entries}. Read off a game's own
 // request (the only pointer in the block past the names), not recalled.
 constexpr std::uint32_t kIdList = 0x5F4u;
+// FILES: a pointer to {maxSecure, maxNormal, maxSystem, resultSecure,
+// resultNormal, resultSystem, secureEntries, normalEntries, systemEntries}.
+// Read off a game's own request (the pointer after kIdList), not recalled.
+constexpr std::uint32_t kFileList = 0x5F8u;
 constexpr std::uint32_t kMinimumSizeWithKey = 0x5ECu;
 } // namespace param
 
@@ -471,6 +477,88 @@ std::uint32_t run_request(psprecomp::GuestMemory &memory, std::uint32_t params) 
         return do_sizes(memory, params);
     case kList:
         return do_list(memory, params);
+    // The dialog-free modes: MAKEDATA creates the save and writes its file,
+    // WRITEDATA writes a file of an existing one, READDATA reads one back. With
+    // no dialog to show they do what SAVE and LOAD do. Seen from one game
+    // (Hot Shots Golf: Open Tee 2 makes its first save with MAKEDATASECURE);
+    // what they do differently on a PSP for a save that already exists, or
+    // with more than one file, is not established here.
+    case kMakeDataSecure:
+    case kMakeData:
+    case kWriteDataSecure:
+    case kWriteData:
+        return do_save(memory, params, save_name);
+    case kReadDataSecure:
+    case kReadData:
+        return do_load(memory, params, save_name);
+    case kFiles: {
+        // FILES lists the files of one save. With no save yet it succeeds with
+        // an empty list. Hot Shots Golf: Open Tee 2 asks at its title right
+        // after an AUTOLOAD found no data, and again before its first save:
+        // a parameter error kept its title retrying and ignoring the pad, and
+        // "no data" made it report "Save failed". Listing an existing save is
+        // not implemented yet and still reports a parameter error.
+        const auto files = files_for(memory, params, save_name);
+        const std::uint32_t list = memory.load32(params + param::kFileList);
+        if (trace_savedata() && list != 0u) {
+            std::cerr << "[savedata] FILES list 0x" << psprecomp::hex32(list) << ":";
+            for (std::uint32_t i = 0; i < 9u; ++i) std::cerr << " " << psprecomp::hex32(memory.load32(list + i * 4u));
+            std::cerr << "\n";
+        }
+        if (!files.game_name.empty() && list != 0u &&
+            !std::filesystem::is_directory(savedata::save_folder(state().memory_stick, files))) {
+            // A game asks FILES before it creates its first save (Hot Shots
+            // Golf: Open Tee 2, after the player names a new game) and shows
+            // "Save failed" on any error, "no data" included. An empty list:
+            // the three result counts after the three maximums are zero.
+            for (std::uint32_t i = 3; i < 6u; ++i) memory.store32(list + i * 4u, 0u);
+            std::cerr << "[savedata] FILES: no save yet, 0 files\n";
+            return 0u;
+        }
+        if (files.game_name.empty() || list == 0u) return result::kLoadParam;
+        // An existing save: its data files, in the secure list (the one Hot
+        // Shots Golf: Open Tee 2 asks for, with room for 30 and none for the
+        // other two). An entry is the PSP's file status record (0x58 bytes:
+        // mode, attributes, a 64-bit size, three dates, reserved words) and
+        // a 16-byte name. Dates are left zero. The game reads this before it
+        // loads or rewrites its save; a parameter error made it report both
+        // "Load failed" and "Save failed".
+        constexpr std::uint32_t kEntryBytes = 0x58u + 16u;
+        const std::uint32_t max_secure = memory.load32(list);
+        const std::uint32_t entries = memory.load32(list + 6u * 4u);
+        std::vector<std::pair<std::string, std::uintmax_t>> found;
+        std::error_code error;
+        for (const auto &entry :
+             std::filesystem::directory_iterator(savedata::save_folder(state().memory_stick, files), error)) {
+            if (!entry.is_regular_file()) continue;
+            std::string name = entry.path().filename().string();
+            std::string upper = name;
+            for (char &c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            if (upper == "PARAM.SFO" || upper == "ICON0.PNG" || upper == "ICON1.PMF" || upper == "ICON1.PNG" ||
+                upper == "PIC1.PNG" || upper == "SND0.AT3")
+                continue;
+            found.emplace_back(std::move(name), entry.file_size());
+        }
+        std::sort(found.begin(), found.end());
+        std::uint32_t count = 0;
+        for (const auto &[name, size] : found) {
+            if (count >= max_secure || entries == 0u) break;
+            const std::uint32_t at = entries + count * kEntryBytes;
+            for (std::uint32_t i = 0; i < kEntryBytes; i += 4u) memory.store32(at + i, 0u);
+            memory.store32(at + 0x00u, 0x21FFu);  // a regular file, rwx
+            memory.store32(at + 0x08u, static_cast<std::uint32_t>(size));
+            memory.store32(at + 0x0Cu, static_cast<std::uint32_t>(static_cast<std::uint64_t>(size) >> 32));
+            write_cstring(memory, at + 0x58u, name, 16u);
+            ++count;
+        }
+        memory.store32(list + 3u * 4u, count);
+        memory.store32(list + 4u * 4u, 0u);
+        memory.store32(list + 5u * 4u, 0u);
+        std::cerr << "[savedata] FILES: " << count << " file(s)";
+        for (std::uint32_t i = 0; i < count; ++i) std::cerr << " " << found[i].first;
+        std::cerr << "\n";
+        return 0u;
+    }
     default:
         // Not used by this game. Report a parameter error so the guest takes
         // its failure path instead of reading results that were never written.

@@ -66,10 +66,18 @@ struct TextureState {
     std::uint32_t clut_max_bytes{};
     std::uint32_t function{};        // TFX: modulate/decal/blend/replace/add
     bool alpha_from_texture{};       // TCC
+    bool color_double{};             // TFX bit 16: the textured colour times two
     std::uint32_t min_filter{};
     std::uint32_t mag_filter{};
     std::uint32_t wrap_s{};
     std::uint32_t wrap_t{};
+    // Texture coordinate generation (0xC0, 0xC1): 0 the vertices' own UVs,
+    // 1 the texture matrix times a source (projection), 2 environment
+    // (shade) mapping from two lights' directions and the normal.
+    std::uint32_t map_mode{};
+    std::uint32_t projection_source{};  // 0 position, 1 UV, 2 normalised normal, 3 normal
+    std::uint32_t shade_light_u{};
+    std::uint32_t shade_light_v{1u};
     // Texture coordinate scale and offset (UV transform).
     float scale_u{1.0f};
     float scale_v{1.0f};
@@ -312,6 +320,9 @@ private:
     std::array<float, 16> projection_{};
     std::array<float, 16> texture_matrix_{};
     std::array<float, 96> bone_matrices_{};
+    // MORPH_WEIGHT0..7 (0x2C..0x33): how a vertex type with several morph
+    // targets blends them.
+    std::array<float, 8> morph_weights_{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     // The GE keeps one auto-incrementing write index per matrix; sharing a
     // single counter lets interleaved uploads scribble over each other.
     std::uint32_t world_write_index_{};
@@ -347,6 +358,6 @@ bool find_vram_copy(std::uint32_t address, std::uint32_t &source, std::uint32_t 
 // and skinned vertices are blended into their bones' space by their weights.
 std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, std::uint32_t vertex_type,
                               std::uint32_t count, std::vector<Vertex> &out,
-                              const float *bone_matrices = nullptr);
+                              const float *bone_matrices = nullptr, const float *morph_weights = nullptr);
 
 } // namespace portablekit::gpu
