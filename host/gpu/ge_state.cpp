@@ -543,7 +543,7 @@ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, 
 
     // A vertex type with several morph targets stores them one after another,
     // and the GE blends every field by the MORPH_WEIGHT registers. Reading only
-    // the first target froze morph-animated meshes (Hot Shots Golf's water).
+    // the first target froze morph-animated meshes such as water.
     const std::uint32_t target_stride = stride / morph_count;
     const bool morphing = morph_count > 1u && morph_weights != nullptr;
     out.clear();

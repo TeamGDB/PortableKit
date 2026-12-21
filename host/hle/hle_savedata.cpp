@@ -479,10 +479,10 @@ std::uint32_t run_request(psprecomp::GuestMemory &memory, std::uint32_t params) 
         return do_list(memory, params);
     // The dialog-free modes: MAKEDATA creates the save and writes its file,
     // WRITEDATA writes a file of an existing one, READDATA reads one back. With
-    // no dialog to show they do what SAVE and LOAD do. Seen from one game
-    // (Hot Shots Golf: Open Tee 2 makes its first save with MAKEDATASECURE);
-    // what they do differently on a PSP for a save that already exists, or
-    // with more than one file, is not established here.
+    // no dialog to show they do what SAVE and LOAD do. Seen from one game,
+    // which makes its first save with MAKEDATASECURE; what they do
+    // differently on a PSP for a save that already exists, or with more than
+    // one file, is not established here.
     case kMakeDataSecure:
     case kMakeData:
     case kWriteDataSecure:
@@ -493,7 +493,7 @@ std::uint32_t run_request(psprecomp::GuestMemory &memory, std::uint32_t params) 
         return do_load(memory, params, save_name);
     case kFiles: {
         // FILES lists the files of one save. With no save yet it succeeds with
-        // an empty list. Hot Shots Golf: Open Tee 2 asks at its title right
+        // an empty list. A game traced asks at its title right
         // after an AUTOLOAD found no data, and again before its first save:
         // a parameter error kept its title retrying and ignoring the pad, and
         // "no data" made it report "Save failed". Listing an existing save is
@@ -507,8 +507,8 @@ std::uint32_t run_request(psprecomp::GuestMemory &memory, std::uint32_t params) 
         }
         if (!files.game_name.empty() && list != 0u &&
             !std::filesystem::is_directory(savedata::save_folder(state().memory_stick, files))) {
-            // A game asks FILES before it creates its first save (Hot Shots
-            // Golf: Open Tee 2, after the player names a new game) and shows
+            // A game asks FILES before it creates its first save (after the
+            // player names a new game) and shows
             // "Save failed" on any error, "no data" included. An empty list:
             // the three result counts after the three maximums are zero.
             for (std::uint32_t i = 3; i < 6u; ++i) memory.store32(list + i * 4u, 0u);
@@ -516,9 +516,8 @@ std::uint32_t run_request(psprecomp::GuestMemory &memory, std::uint32_t params) 
             return 0u;
         }
         if (files.game_name.empty() || list == 0u) return result::kLoadParam;
-        // An existing save: its data files, in the secure list (the one Hot
-        // Shots Golf: Open Tee 2 asks for, with room for 30 and none for the
-        // other two). An entry is the PSP's file status record (0x58 bytes:
+        // An existing save: its data files, in the secure list (the one the
+        // game traced asks for, with room for 30 and none for the other two). An entry is the PSP's file status record (0x58 bytes:
         // mode, attributes, a 64-bit size, three dates, reserved words) and
         // a 16-byte name. Dates are left zero. The game reads this before it
         // loads or rewrites its save; a parameter error made it report both
